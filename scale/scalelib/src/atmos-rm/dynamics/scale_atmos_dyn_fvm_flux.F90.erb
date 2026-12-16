@@ -2,8 +2,8 @@
 % # vi: set sw=4 ts=8:
 <%
  order = [ ["ud1",1], ["cd2",1], ["ud3",2], ["ud3Koren1993",2], ["cd4",2], ["ud5",3], ["cd6",3], ["ud7",4], ["cd8",4] ]
- # The fused vertical momentum stencils require these minimum column depths.
- kmax_min = { "ud7" => 5, "cd8" => 4 }
+ # Any KMAX is accepted: for a column shorter than the stencils of a scheme, the vertical fluxes
+ # of the scheme call those of the next lower scheme of the same family (issue #3871).
 %>
 !-------------------------------------------------------------------------------
 !> module scale_atmos_dyn_fvm_flux
@@ -58,169 +58,41 @@ module scale_atmos_dyn_fvm_flux
        real(RP), intent(in)  :: GSQRT(KA)
        real(RP), intent(in)  :: CDZ(KA)
      end subroutine valueW
-     subroutine flux_phi( &
+     subroutine flux_mf( &
           flux, &
-          mflx, val, GSQRT, &
+          mflx, val, &
+          num_diff, &
+          CDZ, TwoD, &
+          IIS, IIE, JJS, JJE )
+       use scale_precision
+       use scale_atmos_grid_cartesC_index
+       implicit none
+       real(RP), intent(inout) :: flux    (KA,IA,JA)
+       real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux [kg/s]: X (at UYZ), Y (at XVZ) or Z (at XYW; total, 0 at KS-1 and KE)
+       real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at the point of the momentum [m/s]
+       real(RP), intent(in)  :: num_diff(KA,IA,JA) !< flux of the numerical diffusion integrated over the face, at the index of the loop
+       real(RP), intent(in)  :: CDZ(KA)            !< used only by ATMOS_DYN_FVM_fluxMFZ_XYW (face values at KS and KE)
+       logical,  intent(in)  :: TwoD
+       integer,  intent(in)  :: IIS, IIE, JJS, JJE
+     end subroutine flux_mf
+     subroutine flux_phi_mf( &
+          flux, &
+          mflx, val, &
           num_diff, &
           CDZ, &
-          IIS, IIE, JJS, JJE )
+          IIS, IIE, JJS, JJE, &
+          FLAG_NUM_DIFF )
        use scale_precision
        use scale_atmos_grid_cartesC_index
        implicit none
        real(RP), intent(inout) :: flux    (KA,IA,JA)
-       real(RP), intent(in)  :: mflx    (KA,IA,JA)
+       real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux integrated over the face [kg/s]
        real(RP), intent(in)  :: val     (KA,IA,JA)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-       real(RP), intent(in)  :: num_diff(KA,IA,JA)
+       real(RP), intent(in)  :: num_diff(KA,IA,JA) !< flux of the numerical diffusion integrated over the face
        real(RP), intent(in)  :: CDZ(KA)
        integer,  intent(in)  :: IIS, IIE, JJS, JJE
-     end subroutine flux_phi
-     subroutine flux_mom( &
-          flux, &
-          mom, val, DENS, &
-          GSQRT, RMAPF, &
-          num_diff, &
-          CDZ, TwoD, &
-          IIS, IIE, JJS, JJE )
-       use scale_precision
-       use scale_atmos_grid_cartesC_index
-       implicit none
-       real(RP), intent(inout) :: flux    (KA,IA,JA)
-       real(RP), intent(in)  :: mom     (KA,IA,JA)
-       real(RP), intent(in)  :: val     (KA,IA,JA)
-       real(RP), intent(in)  :: DENS    (KA,IA,JA)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-       real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-       real(RP), intent(in)  :: num_diff(KA,IA,JA)
-       real(RP), intent(in)  :: CDZ(KA)
-       logical,  intent(in)  :: TwoD
-       integer,  intent(in)  :: IIS, IIE, JJS, JJE
-     end subroutine flux_mom
-     subroutine flux_z( &
-          flux, &
-          mom, val, DENS, &
-          GSQRT, J33G, &
-          num_diff, &
-          CDZ, TwoD, &
-          IIS, IIE, JJS, JJE )
-       use scale_precision
-       use scale_atmos_grid_cartesC_index
-       implicit none
-       real(RP), intent(inout) :: flux    (KA,IA,JA)
-       real(RP), intent(in)  :: mom     (KA,IA,JA)
-       real(RP), intent(in)  :: val     (KA,IA,JA)
-       real(RP), intent(in)  :: DENS    (KA,IA,JA)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-       real(RP), intent(in)  :: J33G
-       real(RP), intent(in)  :: num_diff(KA,IA,JA)
-       real(RP), intent(in)  :: CDZ(KA)
-       logical,  intent(in)  :: TwoD
-       integer,  intent(in)  :: IIS, IIE, JJS, JJE
-     end subroutine flux_z
-     subroutine flux_wz( &
-          flux, &
-          mom, val, DENS, &
-          GSQRT, J33G, &
-          num_diff, &
-          CDZ, FDZ, &
-          dtrk, &
-          IIS, IIE, JJS, JJE )
-       use scale_precision
-       use scale_atmos_grid_cartesC_index
-       implicit none
-       real(RP), intent(inout) :: flux    (KA,IA,JA)
-       real(RP), intent(in)  :: mom     (KA,IA,JA)
-       real(RP), intent(in)  :: val     (KA,IA,JA)
-       real(RP), intent(in)  :: DENS    (KA,IA,JA)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-       real(RP), intent(in)  :: J33G
-       real(RP), intent(in)  :: num_diff(KA,IA,JA)
-       real(RP), intent(in)  :: CDZ(KA)
-       real(RP), intent(in)  :: FDZ(KA-1)
-       real(RP), intent(in)  :: dtrk
-       integer,  intent(in)  :: IIS, IIE, JJS, JJE
-     end subroutine flux_wz
-     subroutine flux_j( &
-          flux, &
-          mom, val, DENS, &
-          GSQRT, JG, RMAPF, &
-          CDZ, TwoD, &
-          IIS, IIE, JJS, JJE )
-       use scale_precision
-       use scale_atmos_grid_cartesC_index
-       implicit none
-       real(RP), intent(inout) :: flux    (KA,IA,JA)
-       real(RP), intent(in)  :: mom     (KA,IA,JA)
-       real(RP), intent(in)  :: val     (KA,IA,JA)
-       real(RP), intent(in)  :: DENS    (KA,IA,JA)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-       real(RP), intent(in)  :: JG      (KA,IA,JA)
-       real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-       real(RP), intent(in)  :: CDZ(KA)
-       logical,  intent(in)  :: TwoD
-       integer,  intent(in)  :: IIS, IIE, JJS, JJE
-     end subroutine flux_j
-     subroutine flux_zj_w( &
-          flux, fluxJ13, fluxJ23, &
-          momz, momx, momy, val, &
-          DENS, GSQRT, &
-          J33G, J13G, J23G, MAPF, &
-          num_diff, &
-          CDZ, FDZ, dtrk, TwoD, &
-          IIS, IIE, JJS, JJE )
-       use scale_precision
-       use scale_atmos_grid_cartesC_index
-       implicit none
-       real(RP), intent(inout) :: flux    (KA,IA,JA)
-       real(RP), intent(inout) :: fluxJ13 (KA,IA,JA)
-       real(RP), intent(inout) :: fluxJ23 (KA,IA,JA)
-       real(RP), intent(in)  :: momz    (KA,IA,JA)
-       real(RP), intent(in)  :: momx    (KA,IA,JA)
-       real(RP), intent(in)  :: momy    (KA,IA,JA)
-       real(RP), intent(in)  :: val     (KA,IA,JA)
-       real(RP), intent(in)  :: DENS    (KA,IA,JA)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-       real(RP), intent(in)  :: J33G
-       real(RP), intent(in)  :: J13G    (KA,IA,JA)
-       real(RP), intent(in)  :: J23G    (KA,IA,JA)
-       real(RP), intent(in)  :: MAPF    (   IA,JA,2) !< map factor
-       real(RP), intent(in)  :: num_diff(KA,IA,JA)
-       real(RP), intent(in)  :: CDZ(KA)
-       real(RP), intent(in)  :: FDZ(KA-1)
-       real(RP), intent(in)  :: dtrk
-       logical,  intent(in)  :: TwoD
-       integer,  intent(in)  :: IIS, IIE, JJS, JJE
-     end subroutine flux_zj_w
-     subroutine flux_zj( &
-          flux, fluxJ13, fluxJ23, &
-          momz, momx, momy, val, &
-          DENS, GSQRT, F2HW, &
-          J33G, J13G, J23G, MAPF, &
-          num_diff, &
-          CDZ, TwoD, &
-          IIS, IIE, JJS, JJE )
-       use scale_precision
-       use scale_atmos_grid_cartesC_index
-       implicit none
-       real(RP), intent(inout) :: flux    (KA,IA,JA)
-       real(RP), intent(inout) :: fluxJ13 (KA,IA,JA)
-       real(RP), intent(inout) :: fluxJ23 (KA,IA,JA)
-       real(RP), intent(in)  :: momz    (KA,IA,JA)
-       real(RP), intent(in)  :: momx    (KA,IA,JA)
-       real(RP), intent(in)  :: momy    (KA,IA,JA)
-       real(RP), intent(in)  :: val     (KA,IA,JA)
-       real(RP), intent(in)  :: DENS    (KA,IA,JA)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-       real(RP), intent(in)  :: F2HW    (KA,IA,JA)
-       real(RP), intent(in)  :: J33G
-       real(RP), intent(in)  :: J13G    (KA,IA,JA)
-       real(RP), intent(in)  :: J23G    (KA,IA,JA)
-       real(RP), intent(in)  :: MAPF    (   IA,JA,2) !< map factor
-       real(RP), intent(in)  :: num_diff(KA,IA,JA)
-       real(RP), intent(in)  :: CDZ(KA)
-       logical,  intent(in)  :: TwoD
-       integer,  intent(in)  :: IIS, IIE, JJS, JJE
-     end subroutine flux_zj
+       logical,  intent(in)  :: FLAG_NUM_DIFF !< add num_diff (.false.: num_diff is not read)
+     end subroutine flux_phi_mf
   end interface
 
 #ifndef _OPENACC
@@ -228,42 +100,32 @@ module scale_atmos_dyn_fvm_flux
 #endif
   public :: ATMOS_DYN_FVM_flux_valueW_Z
 
+  ! The fluxes of the momenta in the mass-flux form (issue #3869): ATMOS_DYN_FVM_fluxMF<d>_<p>
+  ! is the flux in the direction <d> of the momentum at <p> (MOMZ at XYW, MOMX at UYZ, MOMY at XVZ),
+  ! integrated over the face, computed from the mass fluxes through the faces of the cells at XYZ
+  ! and the velocity (see scale_atmos_dyn_fvm_flux_udcd.F90.erb). The fluxMFX_* are not called in 2-D.
+<% ["XYW", "UYZ", "XVZ"].product(["Z", "X", "Y"]).each do |uvw, dir| %>
+  procedure(flux_mf),   pointer :: ATMOS_DYN_FVM_fluxMF<%=dir%>_<%=uvw%> => NULL()
+  public :: ATMOS_DYN_FVM_fluxMF<%=dir%>_<%=uvw%>
+<% end %>
+  ! The fluxes of a scalar at XYZ (e.g. rho*theta) with the mass flux integrated over the face [kg/s] and num_diff
+  ! integrated over the face (added as is): the flux integrated over the face (issue #3869)
 <% ["Z", "X", "Y"].each do |dir| %>
-  procedure(flux_phi), pointer :: ATMOS_DYN_FVM_flux<%=dir%>_XYZ => NULL()
-  public :: ATMOS_DYN_FVM_flux<%=dir%>_XYZ
-  procedure(flux_phi), pointer :: ATMOS_DYN_FVM_flux<%=dir%>_XYZ_tracer => NULL()
-  public :: ATMOS_DYN_FVM_flux<%=dir%>_XYZ_tracer
+  procedure(flux_phi_mf), pointer :: ATMOS_DYN_FVM_fluxMF<%=dir%>_XYZ => NULL()
+  public :: ATMOS_DYN_FVM_fluxMF<%=dir%>_XYZ
 <% end %>
-
-  ! The vertical fluxes of the momenta (the parts of J33G, J13G and J23G at XYW, UYZ and XVZ) are computed
-  ! together by ATMOS_DYN_FVM_fluxZJ_XYW, ATMOS_DYN_FVM_fluxZJ_UYZ and ATMOS_DYN_FVM_fluxZJ_XVZ (issue #3754).
-  ! With TwoD, fluxJ13 is not computed and momx is not used.
-  ! For UYZ and XVZ, GSQRT is used by the part of J33G w, F2HW by the metric parts.
-  procedure(flux_zj_w), pointer :: ATMOS_DYN_FVM_fluxZJ_XYW => NULL()
-  public :: ATMOS_DYN_FVM_fluxZJ_XYW
-  procedure(flux_zj),   pointer :: ATMOS_DYN_FVM_fluxZJ_UYZ => NULL()
-  public :: ATMOS_DYN_FVM_fluxZJ_UYZ
-  procedure(flux_zj),   pointer :: ATMOS_DYN_FVM_fluxZJ_XVZ => NULL()
-  public :: ATMOS_DYN_FVM_fluxZJ_XVZ
-<% ["XYW", "UYZ", "XVZ"].each do |uvw| %>
-  procedure(<%= uvw=="XYW" ? "flux_wz" : "flux_z" %>), pointer :: ATMOS_DYN_FVM_fluxZ_<%=uvw%>_tracer => NULL()
-  public :: ATMOS_DYN_FVM_fluxZ_<%=uvw%>_tracer
-<% ["X", "Y"].each do |dir| %>
-  procedure(flux_mom), pointer :: ATMOS_DYN_FVM_flux<%=dir%>_<%=uvw%> => NULL()
-  public :: ATMOS_DYN_FVM_flux<%=dir%>_<%=uvw%>
-  procedure(flux_mom), pointer :: ATMOS_DYN_FVM_flux<%=dir%>_<%=uvw%>_tracer => NULL()
-  public :: ATMOS_DYN_FVM_flux<%=dir%>_<%=uvw%>_tracer
-<% end %>
-<% ["J13", "J23"].each do |dir| %>
-  procedure(flux_j), pointer :: ATMOS_DYN_FVM_flux<%=dir%>_<%=uvw%>_tracer => NULL()
-  public :: ATMOS_DYN_FVM_flux<%=dir%>_<%=uvw%>_tracer
-<% end %>
+  ! the same fluxes with the scheme of the tracers (ATMOS_DYN_FVM_FLUX_TRACER_TYPE)
+<% ["Z", "X", "Y"].each do |dir| %>
+  procedure(flux_phi_mf), pointer :: ATMOS_DYN_FVM_fluxMF<%=dir%>_XYZ_tracer => NULL()
+  public :: ATMOS_DYN_FVM_fluxMF<%=dir%>_XYZ_tracer
 <% end %>
 
   !-----------------------------------------------------------------------------
   !
   !++ Public parameters & variables
   !
+  integer, public :: ATMOS_DYN_FVM_flux_nhalo = 0 !< halo width required by the scheme of the momenta (set in ATMOS_DYN_FVM_flux_setup)
+
   !-----------------------------------------------------------------------------
   !
   !++ Private procedure
@@ -299,34 +161,21 @@ contains
       ["real(RP), intent(in) ", "GSQRT(KA)"],
       ["real(RP), intent(in) ", "CDZ  (KA)"] ]
   ]
-  ["Z", "X", "Y"].each do |dir|
-    funcs.push [ "ATMOS_DYN_FVM_flux#{dir}_XYZ", nil ]
-  end
-  ["XYW", "UYZ", "XVZ"].each do |uvw|
-    ["Z", "X", "Y", "J13", "J23"].each do |dir|
-      funcs.push [ "ATMOS_DYN_FVM_flux#{dir}_#{uvw}", nil ]
-    end
-  end
-  # the vertical momentum fluxes: only for the tracers (the three parts are computed together by funcs_zj)
-  funcs_tracer_only = Array.new
-  ["XYW", "UYZ", "XVZ"].each do |uvw|
-    ["Z", "J13", "J23"].each do |dir|
-      funcs_tracer_only.push "ATMOS_DYN_FVM_flux#{dir}_#{uvw}"
-    end
-  end
-  # not in funcs: neither for the tracers nor for the OpenACC wrappers
-  funcs_zj = [ "ATMOS_DYN_FVM_fluxZJ_XYW", "ATMOS_DYN_FVM_fluxZJ_UYZ", "ATMOS_DYN_FVM_fluxZJ_XVZ" ]
+  # the fluxes of the momenta in the mass-flux form (issue #3869): not in funcs
+  funcs_mf = ["XYW", "UYZ", "XVZ"].product(["Z", "X", "Y"]).map{|p, d| "ATMOS_DYN_FVM_fluxMF#{d}_#{p}"}
+  # and those of the scalars at XYZ in the mass-flux form (issue #3869)
+  funcs_mf += ["Z", "X", "Y"].map{|d| "ATMOS_DYN_FVM_fluxMF#{d}_XYZ"}
 %>
 <% order.each do |o, nh| %>
    use scale_atmos_dyn_fvm_flux_<%=o%>, only: &
-      <%= ( funcs.map{|a| "#{a[0]}_#{o}"} + funcs_zj.map{|f| "#{f}_#{o}"} ).join(", &\n      ") %>
+      <%= ( funcs.map{|a| "#{a[0]}_#{o}"} + funcs_mf.map{|f| "#{f}_#{o}"} ).join(", &\n      ") %>
 <% end %>
     implicit none
     character(len=*), intent(in) :: scheme
     character(len=*), intent(in) :: scheme_tracer
     !---------------------------------------------------------------------------
 
-    nullify( ATMOS_DYN_FVM_fluxZJ_XYW, ATMOS_DYN_FVM_fluxZJ_UYZ, ATMOS_DYN_FVM_fluxZJ_XVZ )
+    nullify( <%= funcs_mf.join(", &\n             ") %> )
 
     select case( scheme )
 <%   order.each_with_index do |ary, i|
@@ -335,21 +184,15 @@ contains
 %>
     case( "<%= o.upcase %>" )
       LOG_INFO("ATMOS_DYN_FVM_flux_setup",*) 'the <%=o%> scheme is used for flux calculation'
-<% funcs.each do |func, args|
-     next if funcs_tracer_only.include?(func)
-     if args %>
+<% funcs.each do |func, args| %>
 #ifdef _OPENACC
       i_scheme = <%= i+1 %>
 #else
-<%   end %>
       <%= func %> => <%= func %>_<%= o %>
-<%   if args %>
 #endif
-<%   end
-   end %>
-      ATMOS_DYN_FVM_fluxZJ_XYW => ATMOS_DYN_FVM_fluxZJ_XYW_<%= o %>
-      ATMOS_DYN_FVM_fluxZJ_UYZ => ATMOS_DYN_FVM_fluxZJ_UYZ_<%= o %>
-      ATMOS_DYN_FVM_fluxZJ_XVZ => ATMOS_DYN_FVM_fluxZJ_XVZ_<%= o %>
+<% end %>
+      <%= funcs_mf.map{|f| "#{f} => #{f}_#{o}"}.join("\n      ") %>
+      ATMOS_DYN_FVM_flux_nhalo = <%=nh%>
 
       if ( ( .not. PRC_TwoD ) .and. IHALO < <%=nh%> ) then
          LOG_ERROR("ATMOS_DYN_FVM_flux_setup",*) 'IHALO must be >= ', <%=nh%>
@@ -358,12 +201,7 @@ contains
       if ( JHALO < <%=nh%> ) then
          LOG_ERROR("ATMOS_DYN_FVM_flux_setup",*) 'JHALO must be >= ', <%=nh%>
          call PRC_abort
-      end if<% if kmax_min[o] %>
-
-      if ( KMAX >= 3 .and. KMAX < <%=kmax_min[o]%> ) then
-         LOG_ERROR("ATMOS_DYN_FVM_flux_setup",*) 'KMAX must be 1, 2, or >= ', <%=kmax_min[o]%>, ' for <%=o.upcase%>: ', KMAX
-         call PRC_abort
-      end if<% end %>
+      end if
 
 <% end %>
     case default
@@ -373,10 +211,8 @@ contains
 
     !$acc update device(i_scheme)
 
-    if ( .not. ( associated( ATMOS_DYN_FVM_fluxZJ_XYW ) .and. &
-                 associated( ATMOS_DYN_FVM_fluxZJ_UYZ ) .and. &
-                 associated( ATMOS_DYN_FVM_fluxZJ_XVZ ) ) ) then
-       LOG_ERROR("ATMOS_DYN_FVM_flux_setup",*) 'the vertical momentum fluxes are not set for ', trim(scheme)
+    if ( .not. ( <%= funcs_mf.map{|f| "associated( #{f} )"}.join(" .and. &\n                 ") %> ) ) then
+       LOG_ERROR("ATMOS_DYN_FVM_flux_setup",*) 'the momentum fluxes in the mass-flux form are not set for ', trim(scheme)
        call PRC_abort
     end if
 
@@ -384,11 +220,7 @@ contains
 <%   order.each do |o, nh| %>
     case( "<%= o.upcase %>" )
       LOG_INFO("ATMOS_DYN_FVM_flux_setup",*) 'the <%=o%> scheme is used for flux calculation of tracer'
-<% funcs.each do |func, args|
-     unless args %>
-      <%= func %>_tracer => <%= func %>_<%= o %>
-<%   end
-   end %>
+      <%= ["Z", "X", "Y"].map{|d| "ATMOS_DYN_FVM_fluxMF#{d}_XYZ_tracer => ATMOS_DYN_FVM_fluxMF#{d}_XYZ_#{o}"}.join("\n      ") %>
 
       if ( ( .not. PRC_TwoD ) .and. IHALO < <%=nh%> ) then
          LOG_ERROR("ATMOS_DYN_FVM_flux_setup",*) 'IHALO must be >= ', <%=nh%>
@@ -409,7 +241,6 @@ contains
 
 #ifdef _OPENACC
 <% funcs.each do |func, args|
-  next unless args
   arg = args.map{|a| a[1].sub(/\s*\(\w+\)$/,"") }.join(", ") %>
   subroutine <%=func%>( <%=arg%> )
     !$acc routine vector

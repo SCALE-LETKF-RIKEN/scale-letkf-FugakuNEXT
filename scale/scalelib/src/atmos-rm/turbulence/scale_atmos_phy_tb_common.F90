@@ -153,7 +153,7 @@ contains
     WORK_Z(:,:,:) = UNDEF
     WORK_X(:,:,:) = UNDEF
     WORK_Y(:,:,:) = UNDEF
-    !$end kernels
+    !$acc end kernels
 #endif
 
     if ( twoD ) then

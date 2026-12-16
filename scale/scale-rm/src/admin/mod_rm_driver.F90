@@ -722,11 +722,15 @@ contains
        REAL_PHI => ATMOS_GRID_CARTESC_REAL_PHI, &
        AREA     => ATMOS_GRID_CARTESC_REAL_AREA
     use scale_time, only: &
-       TIME_NOWDAYSEC
+       TIME_NOWDAYSEC, &
+       TIME_NOWSTEP
     use mod_admin_restart, only: &
        ADMIN_restart_read
     use mod_atmos_admin, only: &
-       ATMOS_do
+       ATMOS_do, &
+       ATMOS_sw_dyn
+    use mod_atmos_dyn_driver, only: &
+       ATMOS_DYN_driver_check_short_step
     use mod_atmos_driver, only: &
        ATMOS_driver_calc_tendency, &
        ATMOS_driver_calc_tendency_from_sflux, &
@@ -787,6 +791,7 @@ contains
     if ( ATMOS_do ) then
        ! calc diagnostics
        call ATMOS_vars_calc_diagnostics
+       if ( TIME_NOWSTEP == 1 .and. ATMOS_sw_dyn ) call ATMOS_DYN_driver_check_short_step
        call PROF_rapstart('ATM_Refstate', 2)
        call ATMOS_REFSTATE_update( KA, KS, KE, IA, IS, IE, ISB, IEB, JA, JS, JE, JSB, JEB, &
                                    DENS(:,:,:), POTT(:,:,:), TEMP(:,:,:), PRES(:,:,:), QV(:,:,:), & ! [IN]

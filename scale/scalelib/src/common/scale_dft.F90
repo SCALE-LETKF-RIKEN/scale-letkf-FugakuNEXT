@@ -15,15 +15,18 @@ module scale_dft
   use scale_const, only: &
     PI => CONST_PI
   implicit none
+  private
 
   public :: DFT_setup
   public :: DFT_finalize
+  public :: DFT_g2s
   public :: DFT_g2g
   public :: DFT_g2g_divfree
 
   integer, private :: IMAX, JMAX ! number of total grids for spectral transform
   integer, private :: IGS, JGS ! global index
   integer, private :: LMM, MMM ! maximum truncation wavenumber
+  real(RP), private :: ASPECT   ! ratio of the lengths of the periodic domain, Lx/Ly
 
   ! table for trigonometric function
   real(RP), private, allocatable :: table_x(:,:), table_y(:,:)
@@ -33,11 +36,15 @@ module scale_dft
 
 contains
 
-  subroutine DFT_setup(KA,KS,KE,IA,IS,IE,JA,JS,JE,LM,MM)
+  !> setup of the transforms on the doubly periodic domain of the lengths LX and LY:
+  !> the wavenumbers (l,m) correspond to (2 pi l/LX, 2 pi m/LY); only the ratio LX/LY is
+  !> used (in DFT_g2g_divfree)
+  subroutine DFT_setup(KA,KS,KE,IA,IS,IE,JA,JS,JE,LM,MM,LX,LY)
     implicit none
     integer,intent(in) :: KA, IA, JA
     integer,intent(in) :: KS, KE, IS, IE, JS, JE
     integer,intent(in) :: LM, MM
+    real(RP),intent(in) :: LX, LY ! lengths of the periodic domain in x and y
     real(RP) :: x, y
     integer :: i, j, k, l, m
 
@@ -49,6 +56,8 @@ contains
 
     LMM = LM
     MMM = MM
+
+    ASPECT = LX / LY
 
     allocate( table_x(IS:IE,0:2*LM), table_y(JS:JE,0:2*MM) )
     allocate( table_l(0:2*LM), table_m(0:2*MM) )
@@ -112,17 +121,19 @@ contains
 
   subroutine DFT_g2s(KA,KS,KE,IA,IS,IE,JA,JS,JE,LM,MM,f,s)
     ! Grid to spectral transformation
+    ! s is set at all the levels: the levels outside KS:KE are zero. It is intent(inout),
+    ! not intent(out), so that its prior contents are defined for the callers (and the
+    ! unit test) that check that all the levels are overwritten
     integer,intent(in) :: KA, IA, JA
     integer,intent(in) :: KS, KE, IS, IE, JS, JE
     integer,intent(in) :: LM, MM
     real(RP), intent(in) :: f(KA, IA, JA) ! x: full level, y: full level
-    real(RP), intent(out) :: s(KA,0:2*LM,0:2*MM)
-    real(RP) ::  work_s(KA,0:2*LM,0:2*MM)
+    real(RP), intent(inout) :: s(KA,0:2*LM,0:2*MM)
     real(RP) :: c, tb
     integer :: i, j, k, l, m
     integer :: ierr
 
-    !$acc data copyin(f) copyout(s) create(work_s)
+    !$acc data copyin(f) copyout(s)
 
     c = 1.0_RP/IMAX
     !$acc kernels
@@ -142,11 +153,12 @@ contains
     enddo
     !$acc end kernels
 
+    ! all the levels: the levels outside KS:KE are also summed by MPI_Allreduce
     !$acc kernels
     do m = 0, 2*MM
       do l = 0, 2*LM
-        do k = KS, KE
-          work_s(k,l,m) = 0
+        do k = 1, KA
+          s(k,l,m) = 0
         enddo
       enddo
     enddo
@@ -154,20 +166,24 @@ contains
 
     c = 1.0_RP/JMAX
     !$acc kernels
+    !$acc loop independent private(tb)
     do m = 0, 2*MM
+      !$acc loop seq
       do j = JS, JE
         tb = table_y(j,m)*c
+        !$acc loop independent collapse(2)
         do l = 0, 2*LM
           do k = KS, KE
-             !$acc atomic
-            work_s(k,l,m) = work_s(k,l,m) + work(k,l,j)*tb
+            s(k,l,m) = s(k,l,m) + work(k,l,j)*tb
           enddo
         enddo
       enddo
     enddo
     !$acc end kernels
 
-    call MPI_Allreduce(work_s, s, KA*(2*LM+1)*(2*MM+1), COMM_Datatype, MPI_SUM, PRC_LOCAL_COMM_WORLD, ierr)
+    !$acc update host(s)
+    call MPI_Allreduce(MPI_IN_PLACE, s, KA*(2*LM+1)*(2*MM+1), COMM_Datatype, MPI_SUM, PRC_LOCAL_COMM_WORLD, ierr)
+    !$acc update device(s)
 
     !$acc end data
 
@@ -206,6 +222,7 @@ contains
     !$acc end kernels
 
     !$acc kernels
+    !$acc loop seq
     do m = 0, 2*MM
       if( m == 0 ) then
         c = 1
@@ -214,9 +231,9 @@ contains
       endif
       do j = JS, JE
         tb = table_y(j,m)*c
+        !$acc loop independent collapse(2)
         do l = 0, 2*LM
           do k = KS, KE
-             !$acc atomic
              work(k,l,j) = work(k,l,j) + s(k,l,m)*tb
           enddo
         enddo
@@ -225,12 +242,14 @@ contains
     !$acc end kernels
 
     !$acc kernels
+    !$acc loop independent private(c, tb)
     do j = JS, JE
       do i = IS, IE
         do k = KS, KE
           f(k,i,j) = 0
         enddo
       enddo
+      !$acc loop seq
       do l = 0, 2*LM
         if( l == 0 ) then
           c = 1
@@ -239,8 +258,8 @@ contains
         endif
         do i = IS, IE
           tb = table_x(i,l)*c
+          !$acc loop independent
           do k = KS, KE
-             !$acc atomic
              f(k,i,j) = f(k,i,j) + work(k,l,j)*tb
           enddo
         enddo
@@ -266,6 +285,9 @@ contains
   end subroutine DFT_g2g
 
   ! Grid to Grid transformation of vector field with horizontal divergence filter
+  ! the wavenumbers in y are scaled by ASPECT = LX/LY (the wavenumber vector
+  ! (2 pi l/LX, 2 pi m/LY) times LX/(2 pi)), so that the projection is correct
+  ! also on a non-square domain
   subroutine DFT_g2g_divfree(KA,KS,KE,IA,IS,IE,JA,JS,JE,LM,MM,u,v)
     integer,intent(in) :: KA, IA, JA
     integer,intent(in) :: KS, KE, IS, IE, JS, JE
@@ -277,6 +299,10 @@ contains
     real(RP) :: s2(KA,0:2*LM,0:2*MM)
     real(RP) :: s3(KA,0:2*LM,0:2*MM)
     real(RP) :: a, b, fac
+    real(RP) :: asp, fm
+
+    ! a local copy of the module variable for the kernels
+    asp = ASPECT
 
     !$acc data copy(u,v) create(s1,s2,s3)
 
@@ -338,10 +364,11 @@ contains
     ! + (- du/dy)
     !$acc kernels
     do m = 1, mm
+      fm = asp*m
       do l = 0, 2*lm
         do k = KS, KE
-          s3(k,l,2*m-1) = s3(k,l,2*m-1) + m*s1(k,l,2*m)
-          s3(k,l,2*m)   = s3(k,l,2*m)   - m*s1(k,l,2*m-1)
+          s3(k,l,2*m-1) = s3(k,l,2*m-1) + fm*s1(k,l,2*m)
+          s3(k,l,2*m)   = s3(k,l,2*m)   - fm*s1(k,l,2*m-1)
         enddo
       enddo
     enddo
@@ -366,7 +393,8 @@ contains
 
     !$acc kernels
     do m = 1, mm
-      fac = 1.0_RP/ (m*m)
+      fm = asp*m
+      fac = 1.0_RP/ (fm*fm)
       do k = KS, KE
         s3(k,0,2*m-1) = s3(k,0,2*m-1)*fac
         s3(k,0,2*m)   = s3(k,0,2*m)*fac
@@ -376,8 +404,9 @@ contains
 
     !$acc kernels
     do m = 1, mm
+      fm = asp*m
       do l = 1, lm
-        fac = 1.0_RP/ (l*l+m*m)
+        fac = 1.0_RP/ (l*l+fm*fm)
         do k = KS, KE
           s3(k,2*l-1,2*m-1) = s3(k,2*l-1,2*m-1)*fac
           s3(k,2*l-1,2*m)   = s3(k,2*l-1,2*m)*fac
@@ -400,10 +429,11 @@ contains
     !$acc end kernels
     !$acc kernels
     do m = 1, mm
+      fm = asp*m
       do l = 0, 2*lm
         do k = KS, KE
-          s1(k,l,2*m-1) = -m*s3(k,l,2*m)
-          s1(k,l,2*m)   =  m*s3(k,l,2*m-1)
+          s1(k,l,2*m-1) = -fm*s3(k,l,2*m)
+          s1(k,l,2*m)   =  fm*s3(k,l,2*m-1)
         enddo
       enddo
     enddo

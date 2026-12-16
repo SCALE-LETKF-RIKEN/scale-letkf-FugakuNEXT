@@ -32,35 +32,33 @@ module scale_atmos_dyn_tinteg_tracer
   !> Runge-Kutta loop
   abstract interface
      subroutine tinteg( &
-          QTRC, & ! (out)
+          QTRC, & ! (inout)
           qflx, & ! (out)
           QTRC0, RHOQ_t, &! (in)
+          D0, D, & ! (in)
           DENS0, DENS, & ! (in)
           mflx_hi, num_diff, & ! (in)
-          GSQRT, MAPF, & ! (in)
-          CDZ, RCDZ, RCDX, RCDY, & ! (in)
+          CDZ, & ! (in)
           BND_W, BND_E, BND_S, BND_N, & ! (in)
           TwoD, & ! (in)
           dtl, & ! (in)
           FLAG_FCT_TRACER, & ! (in)
-          FLAG_FCT_ALONG_STREAM ) ! (in)
+          FLAG_FCT_ALONG_STREAM, & ! (in)
+          FLAG_NUM_DIFF ) ! (in)
        use scale_precision
        use scale_atmos_grid_cartesC_index
        use scale_index
        real(RP), intent(inout) :: QTRC    (KA,IA,JA)
-       real(RP), intent(out)   :: qflx    (KA,IA,JA,3)
+       real(RP), intent(out)   :: qflx    (KA,IA,JA,3) ! integrated over the face [kg/s]
        real(RP), intent(in)    :: QTRC0   (KA,IA,JA)
        real(RP), intent(in)    :: RHOQ_t  (KA,IA,JA)
-       real(RP), intent(in)    :: DENS0   (KA,IA,JA)
+       real(RP), intent(in)    :: D0      (KA,IA,JA)   ! masses of the cells [kg] at the beginning and the end of the step
+       real(RP), intent(in)    :: D       (KA,IA,JA)   ! (VOL_XYZ DENS0, VOL_XYZ DENS); inner cells
+       real(RP), intent(in)    :: DENS0   (KA,IA,JA)   ! densities of the same times [kg/m3], read only with FLAG_FCT_TRACER
        real(RP), intent(in)    :: DENS    (KA,IA,JA)
-       real(RP), intent(in)    :: mflx_hi (KA,IA,JA,3)
-       real(RP), intent(in)    :: num_diff(KA,IA,JA,3)
-       real(RP), intent(in)    :: GSQRT   (KA,IA,JA,I_XYZ_MAX)
-       real(RP), intent(in)    :: MAPF    (IA,JA)
+       real(RP), intent(in)    :: mflx_hi (KA,IA,JA,3) ! integrated over the face [kg/s]
+       real(RP), intent(in)    :: num_diff(KA,IA,JA,3) ! integrated over the face [kg/s]
        real(RP), intent(in)    :: CDZ(KA)
-       real(RP), intent(in)    :: RCDZ(KA)
-       real(RP), intent(in)    :: RCDX(IA)
-       real(RP), intent(in)    :: RCDY(JA)
        logical,  intent(in)    :: BND_W
        logical,  intent(in)    :: BND_E
        logical,  intent(in)    :: BND_S
@@ -69,6 +67,7 @@ module scale_atmos_dyn_tinteg_tracer
        real(RP), intent(in)    :: dtl
        logical,  intent(in)    :: FLAG_FCT_TRACER
        logical,  intent(in)    :: FLAG_FCT_ALONG_STREAM
+       logical,  intent(in)    :: FLAG_NUM_DIFF ! add the numerical diffusion num_diff to the fluxes (.false.: num_diff is not read)
      end subroutine tinteg
      subroutine finalize
      end subroutine finalize
@@ -103,7 +102,8 @@ contains
     use scale_prc, only: &
        PRC_abort
     use scale_atmos_dyn_tinteg_tracer_euler, only: &
-       ATMOS_DYN_Tinteg_tracer_euler_setup, &
+       ATMOS_DYN_Tinteg_tracer_euler_setup,    &
+       ATMOS_DYN_Tinteg_tracer_euler_finalize, &
        ATMOS_DYN_Tinteg_tracer_euler
     use scale_atmos_dyn_tinteg_tracer_rk3, only: &
        ATMOS_DYN_Tinteg_tracer_rk3_setup,    &
@@ -133,6 +133,7 @@ contains
        call ATMOS_DYN_Tinteg_tracer_euler_setup( &
             ATMOS_DYN_Tinteg_tracer_TYPE )
        ATMOS_DYN_Tinteg_tracer => ATMOS_DYN_Tinteg_tracer_euler
+       ATMOS_DYN_Tinteg_tracer_finalize => ATMOS_DYN_Tinteg_tracer_euler_finalize
     case( 'RK3WS2002' )
        call ATMOS_DYN_Tinteg_tracer_rk3_setup( &
             ATMOS_DYN_Tinteg_tracer_TYPE )

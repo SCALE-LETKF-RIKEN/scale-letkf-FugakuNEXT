@@ -19,11 +19,18 @@ module scale_matrix
   !
   !++ used modules
   !
+  use, intrinsic :: iso_fortran_env, only: int64
   use scale_precision
   use scale_io
   use scale_prof
+  use scale_prc, only: &
+    PRC_abort
 #ifdef USE_CUDALIB
   use cusparse
+  use cudafor, only: &
+     cudaStreamSynchronize, &
+     cuda_stream_kind, &
+     cudaSuccess
 #endif
   !-----------------------------------------------------------------------------
   implicit none
@@ -69,7 +76,7 @@ module scale_matrix
   type(cusparseHandle) :: handle
   real(RP), allocatable :: pbuffer(:)
   !$acc declare device_resident(pbuffer)
-  integer(8) :: bufsize
+  integer(int64) :: bufsize
   integer :: status
 #endif
   !-----------------------------------------------------------------------------
@@ -124,6 +131,31 @@ contains
     return
   end subroutine MATRIX_finalize
 
+#ifdef USE_CUDALIB
+  !-----------------------------------------------------------------------------
+  !> Complete the solve before its output is used on another OpenACC queue.
+  subroutine MATRIX_wait_cusparse
+    implicit none
+
+    integer(kind=cuda_stream_kind) :: stream
+    integer :: cuda_status
+    !---------------------------------------------------------------------------
+
+    status = cusparseGetStream(handle, stream)
+    if ( status /= CUSPARSE_STATUS_SUCCESS ) then
+       LOG_ERROR("MATRIX_wait_cusparse",*) "cusparseGetStream failed: ", status
+       call PRC_abort
+    end if
+    cuda_status = cudaStreamSynchronize(stream)
+    if ( cuda_status /= cudaSuccess ) then
+       LOG_ERROR("MATRIX_wait_cusparse",*) "cudaStreamSynchronize failed: ", cuda_status
+       call PRC_abort
+    end if
+
+    return
+  end subroutine MATRIX_wait_cusparse
+#endif
+
   !-----------------------------------------------------------------------------
   !> solve tridiagonal matrix with Thomas's algorithm
 !OCL SERIAL
@@ -158,6 +190,12 @@ contains
 
     integer :: k
     !---------------------------------------------------------------------------
+
+    if ( KE == KS ) then
+       ! one row (issue #3871): ld(KS) and ud(KE) lie outside the system
+       ov(KS) = iv(KS) / md(KS)
+       return
+    end if
 
     ! foward reduction
     c_ta(KS) = ud(KS) / md(KS)
@@ -224,6 +262,11 @@ contains
     integer :: k, k1, k2, l
 
     kmax = KE - KS + 1
+    if ( kmax == 1 ) then
+       ! one row (issue #3871): the reduction below would not write ov
+       ov(KS) = iv(KS) / md(KS)
+       return
+    end if
     lmax = floor( log(real(kmax,RP)) / log(2.0_RP) ) - 1
 
     a1_cr(:) = ld(KS:KE)
@@ -337,10 +380,14 @@ contains
     kmax = KE - KS + 1
     lmax = ceiling( log(real(kmax,RP)) / log(2.0_RP) )
 
-    a1_pcr(:,1) = ld(KS:KE)
-    b1_pcr(:,1) = md(KS:KE)
-    c1_pcr(:,1) = ud(KS:KE)
-    x1_pcr(:,1) = iv(KS:KE)
+    ! ld(KS) and ud(KE) lie outside the system and are not read: they may be
+    ! garbage, even NaN, which the reduction would multiply by zero (issue #3973)
+    a1_pcr(1,1)        = 0.0_RP
+    a1_pcr(2:kmax,1)   = ld(KS+1:KE)
+    b1_pcr(:,1)        = md(KS:KE)
+    c1_pcr(1:kmax-1,1) = ud(KS:KE-1)
+    c1_pcr(kmax,1)     = 0.0_RP
+    x1_pcr(:,1)        = iv(KS:KE)
 
     st = 1
     iw1 = 1
@@ -389,8 +436,6 @@ contains
        ud, md, ld, &
        iv,         &
        ov          )
-    use scale_prc, only: &
-       PRC_abort
     implicit none
     integer,  intent(in)  :: KA, KS, KE
     integer,  intent(in)  :: IA, IS, IE
@@ -402,10 +447,11 @@ contains
 
     real(RP), intent(out) :: ov(KA,IA) ! output vector
 
-#ifdef USE_CUDALIB
-    integer(8) :: bsize
-#elif defined(_OPENACC)
+#ifdef _OPENACC
     real(RP) :: work(KS:KE,4) ! for CR
+#ifdef USE_CUDALIB
+    integer(int64) :: bsize
+#endif
 #else
     real(RP) :: c(LSIZE,KS:KE)
     real(RP) :: d(LSIZE,KS:KE)
@@ -418,54 +464,61 @@ contains
 
     !$acc data copyin(ud,md,ld,iv) copyout(ov)
 
+#ifdef _OPENACC
 #ifdef USE_CUDALIB
-    !$acc host_data use_device(ud,md,ld,iv)
+    if ( KE - KS + 1 >= 3 ) then
+       !$acc host_data use_device(ud,md,ld,iv)
 #ifdef SINGLE
-    status = cusparseSgtsv2StridedBatch_bufferSizeExt( &
+       status = cusparseSgtsv2StridedBatch_bufferSizeExt( &
 #else
-    status = cusparseDgtsv2StridedBatch_bufferSizeExt( &
+       status = cusparseDgtsv2StridedBatch_bufferSizeExt( &
 #endif
-         handle, &
-         KE-KS+1, &
-         ld(KS,IS), md(KS,IS), ud(KS,IS), &
-         iv(KS,IS), &
-         IE-IS+1, KA, &
-         bsize )
-    !$acc end host_data
-    if ( status /= CUSPARSE_STATUS_SUCCESS ) then
-       LOG_ERROR("MATRIX_SOLVER_tridiagonal_2D",*) "cusparseDgtsv2StridedBatch_bufferSizeExt failed: ", status
-       call PRC_abort
-    end if
-    if ( bsize > bufsize ) then
-       if ( allocated(pbuffer) ) deallocate( pbuffer )
-       allocate( pbuffer(bsize/RP) )
-       bufsize = bsize
-    end if
+            handle, &
+            KE-KS+1, &
+            ld(KS,IS), md(KS,IS), ud(KS,IS), &
+            iv(KS,IS), &
+            IE-IS+1, KA, &
+            bsize )
+       !$acc end host_data
+       if ( status /= CUSPARSE_STATUS_SUCCESS ) then
+          LOG_ERROR("MATRIX_SOLVER_tridiagonal_2D",*) "cusparseDgtsv2StridedBatch_bufferSizeExt failed: ", status
+          call PRC_abort
+       end if
+       if ( bsize > bufsize ) then
+          if ( allocated(pbuffer) ) deallocate( pbuffer )
+          allocate( pbuffer((bsize+storage_size(0.0_RP)/8-1)/(storage_size(0.0_RP)/8)) )
+          bufsize = bsize
+       end if
 
-    !$acc kernels
-    ov(:,IS:IE) = iv(:,IS:IE)
-    !$acc end kernels
+       !$acc kernels
+       ov(:,IS:IE) = iv(:,IS:IE)
+       !$acc end kernels
 
-    !$acc host_data use_device(ud,md,ld,ov,pbuffer)
+       !$acc host_data use_device(ud,md,ld,ov,pbuffer)
 #ifdef SINGLE
-    status = cusparseSgtsv2StridedBatch( &
+       status = cusparseSgtsv2StridedBatch( &
 #else
-    status = cusparseDgtsv2StridedBatch( &
+       status = cusparseDgtsv2StridedBatch( &
 #endif
-         handle, &
-         KE-KS+1, &
-         ld(KS,IS), md(KS,IS), ud(KS,IS), & ! (in)
-         ov(KS,IS), & ! (in,out)
-         IE-IS+1, KA, &
-         pbuffer )
-    !$acc end host_data
-    if ( status /= CUSPARSE_STATUS_SUCCESS ) then
-       LOG_ERROR("MATRIX_SOLVER_tridiagonal_2D",*) "cusparseDgtsv2StridedBatch failed: ", status
-       call PRC_abort
-    end if
+            handle, &
+            KE-KS+1, &
+            ld(KS,IS), md(KS,IS), ud(KS,IS), & ! (in)
+            ov(KS,IS), & ! (in,out)
+            IE-IS+1, KA, &
+            pbuffer )
+       !$acc end host_data
+       if ( status /= CUSPARSE_STATUS_SUCCESS ) then
+          LOG_ERROR("MATRIX_SOLVER_tridiagonal_2D",*) "cusparseDgtsv2StridedBatch failed: ", status
+          call PRC_abort
+       end if
 
-#elif defined(_OPENACC)
+       ! cuSPARSE returns before the solve finishes. With ov already present, the
+       ! data region does not copy it out or wait for it (issue #3611).
+       call MATRIX_wait_cusparse
 
+    else
+       ! cuSPARSE gtsv2StridedBatch requires at least 3 rows (issue #3871)
+#endif
     !$acc kernels
     !$acc loop independent private(work)
     do i = IS, IE
@@ -476,56 +529,68 @@ contains
                                              ov(:,i) )
     end do
     !$acc end kernels
+#ifdef USE_CUDALIB
+    end if
+#endif
 
 #else
 
-    do ii = IS, IE, LSIZE
-
-       ! foward reduction
-       do l = 1, LSIZE
-          i = ii + l - 1
-          if ( i <= IE ) then
-             c(l,KS) = ud(KS,i) / md(KS,i)
-             d(l,KS) = iv(KS,i) / md(KS,i)
-          end if
+    if ( KE == KS ) then
+       ! one row (issue #3871): ld(KS) and ud(KE) lie outside the system
+       do i = IS, IE
+          ov(KS,i) = iv(KS,i) / md(KS,i)
        end do
-       do k = KS+1, KE-1
+    else
+
+       do ii = IS, IE, LSIZE
+
+          ! foward reduction
           do l = 1, LSIZE
              i = ii + l - 1
              if ( i <= IE ) then
-                rdenom = 1.0_RP / ( md(k,i) - ld(k,i) * c(l,k-1) )
-                c(l,k) =             ud(k,i)              * rdenom
-                d(l,k) = ( iv(k,i) - ld(k,i) * d(l,k-1) ) * rdenom
+                c(l,KS) = ud(KS,i) / md(KS,i)
+                d(l,KS) = iv(KS,i) / md(KS,i)
              end if
           end do
-       end do
-
-       ! backward substitution
-       do l = 1, LSIZE
-          i = ii + l - 1
-          if ( i <= IE ) then
-             w(l,KE) = ( iv(KE,i) - ld(KE,i) * d(l,KE-1) ) / ( md(KE,i) - ld(KE,i) * c(l,KE-1) )
-          end if
-       end do
-       do k = KE-1, KS, -1
-          do l = 1, LSIZE
-             i = ii + l - 1
-             if ( i <= IE ) then
-                w(l,k) = d(l,k) - c(l,k) * w(l,k+1)
-             end if
-          end do
-       enddo
-
-       do l = 1, LSIZE
-          i = ii + l - 1
-          if ( i <= IE ) then
-             do k = KS, KE
-                ov(k,i) = w(l,k)
+          do k = KS+1, KE-1
+             do l = 1, LSIZE
+                i = ii + l - 1
+                if ( i <= IE ) then
+                   rdenom = 1.0_RP / ( md(k,i) - ld(k,i) * c(l,k-1) )
+                   c(l,k) =             ud(k,i)              * rdenom
+                   d(l,k) = ( iv(k,i) - ld(k,i) * d(l,k-1) ) * rdenom
+                end if
              end do
-          end if
+          end do
+
+          ! backward substitution
+          do l = 1, LSIZE
+             i = ii + l - 1
+             if ( i <= IE ) then
+                w(l,KE) = ( iv(KE,i) - ld(KE,i) * d(l,KE-1) ) / ( md(KE,i) - ld(KE,i) * c(l,KE-1) )
+             end if
+          end do
+          do k = KE-1, KS, -1
+             do l = 1, LSIZE
+                i = ii + l - 1
+                if ( i <= IE ) then
+                   w(l,k) = d(l,k) - c(l,k) * w(l,k+1)
+                end if
+             end do
+          enddo
+
+          do l = 1, LSIZE
+             i = ii + l - 1
+             if ( i <= IE ) then
+                do k = KS, KE
+                   ov(k,i) = w(l,k)
+                end do
+             end if
+          end do
+
        end do
 
-    end do
+    end if
 
 #endif
 
@@ -558,6 +623,14 @@ contains
 
     integer :: k, l
     !---------------------------------------------------------------------------
+
+    if ( KE == KS ) then
+       ! one row (issue #3871): ld(KS) and ud(KE) lie outside the system
+       do l = 1, LSIZE
+          ov(KS,l) = iv(KS,l) / md(KS,l)
+       end do
+       return
+    end if
 
     ! foward reduction
     do l = 1, LSIZE
@@ -616,6 +689,14 @@ contains
 
     integer :: k, l
     !---------------------------------------------------------------------------
+
+    if ( KE == KS ) then
+       ! one row (issue #3871): ld(KS) and ud(KE) lie outside the system
+       do l = 1, LSIZE
+          ov(l,KS) = iv(l,KS) / md(l,KS)
+       end do
+       return
+    end if
 
     ! foward reduction
     do l = 1, LSIZE
@@ -678,12 +759,13 @@ contains
 
     logical,  intent(in), optional :: mask(IA,JA)
 
+#ifdef _OPENACC
+    real(RP) :: work(KS:KE,4) ! for CR
 #ifdef USE_CUDALIB
     real(RP), pointer :: ovl(:,:,:)
     real(RP), target :: buf(KA,IA,JA)
-    integer(8) :: bsize
-#elif defined(_OPENACC)
-    real(RP) :: work(KS:KE,4) ! for CR
+    integer(int64) :: bsize
+#endif
 #else
     real(RP) :: udl(LSIZE,KA)
     real(RP) :: mdl(LSIZE,KA)
@@ -701,75 +783,81 @@ contains
     !$acc data copyin(ud,md,ld,iv) copyout(ov)
     !$acc data copyin(mask) if( present(mask) )
 
+#ifdef _OPENACC
 #ifdef USE_CUDALIB
-    !$acc host_data use_device(ud,md,ld,iv)
+    if ( KE - KS + 1 >= 3 ) then
+       !$acc host_data use_device(ud,md,ld,iv)
 #ifdef SINGLE
-    status = cusparseSgtsv2StridedBatch_bufferSizeExt( &
+       status = cusparseSgtsv2StridedBatch_bufferSizeExt( &
 #else
-    status = cusparseDgtsv2StridedBatch_bufferSizeExt( &
+       status = cusparseDgtsv2StridedBatch_bufferSizeExt( &
 #endif
-         handle, &
-         KE-KS+1, &
-         ld(KS,1,1), md(KS,1,1), ud(KS,1,1), &
-         iv(KS,1,1), &
-         IA*JA, KA, &
-         bsize )
-    !$acc end host_data
-    if ( status /= CUSPARSE_STATUS_SUCCESS ) then
-       LOG_ERROR("MATRIX_SOLVER_tridiagonal_3D",*) "cusparseDgtsv2StridedBatch_bufferSizeExt failed: ", status
-       call PRC_abort
-    end if
-    if ( bsize > bufsize ) then
-       if ( bufsize > 0 ) deallocate( pbuffer )
-       allocate( pbuffer(bsize/RP) )
-       bufsize = bsize
-    end if
+            handle, &
+            KE-KS+1, &
+            ld(KS,1,1), md(KS,1,1), ud(KS,1,1), &
+            iv(KS,1,1), &
+            IA*JA, KA, &
+            bsize )
+       !$acc end host_data
+       if ( status /= CUSPARSE_STATUS_SUCCESS ) then
+          LOG_ERROR("MATRIX_SOLVER_tridiagonal_3D",*) "cusparseDgtsv2StridedBatch_bufferSizeExt failed: ", status
+          call PRC_abort
+       end if
+       if ( bsize > bufsize ) then
+          if ( allocated(pbuffer) ) deallocate( pbuffer )
+          allocate( pbuffer((bsize+storage_size(0.0_RP)/8-1)/(storage_size(0.0_RP)/8)) )
+          bufsize = bsize
+       end if
 
-    if ( present(mask) ) then
-       !$acc enter data create(buf)
-       ovl => buf
-    else
-       ovl => ov
-    end if
-    !$acc kernels
-    ovl(:,:,:) = iv(:,:,:)
-    !$acc end kernels
-    !$acc host_data use_device(ud,md,ld,ovl,pbuffer)
-#ifdef SINGLE
-    status = cusparseSgtsv2StridedBatch( &
-#else
-    status = cusparseDgtsv2StridedBatch( &
-#endif
-         handle, &
-         KE-KS+1, &
-         ld(KS,1,1), md(KS,1,1), ud(KS,1,1), & ! (in)
-         ovl(KS,1,1), & ! (in,out)
-         IA*JA, KA, &
-         pbuffer )
-    !$acc end host_data
-    if ( status /= CUSPARSE_STATUS_SUCCESS ) then
-       LOG_ERROR("MATRIX_SOLVER_tridiagonal_3D",*) "cusparseDgtsv2StridedBatch failed: ", status
-       call PRC_abort
-    end if
-
-    if ( present(mask) ) then
+       if ( present(mask) ) then
+          !$acc enter data create(buf)
+          ovl => buf
+       else
+          ovl => ov
+       end if
        !$acc kernels
-       !$acc loop independent collapse(3)
-       do j = JS, JE
-       do i = IS, IE
-       do k = KS, KE
-          if ( mask(i,j) ) then
-             ov(k,i,j) = ovl(k,i,j)
-          end if
-       end do
-       end do
-       end do
+       ovl(:,:,:) = iv(:,:,:)
        !$acc end kernels
-       !$acc exit data delete(buf)
-    end if
+       !$acc host_data use_device(ud,md,ld,ovl,pbuffer)
+#ifdef SINGLE
+       status = cusparseSgtsv2StridedBatch( &
+#else
+       status = cusparseDgtsv2StridedBatch( &
+#endif
+            handle, &
+            KE-KS+1, &
+            ld(KS,1,1), md(KS,1,1), ud(KS,1,1), & ! (in)
+            ovl(KS,1,1), & ! (in,out)
+            IA*JA, KA, &
+            pbuffer )
+       !$acc end host_data
+       if ( status /= CUSPARSE_STATUS_SUCCESS ) then
+          LOG_ERROR("MATRIX_SOLVER_tridiagonal_3D",*) "cusparseDgtsv2StridedBatch failed: ", status
+          call PRC_abort
+       end if
 
-#elif defined(_OPENACC)
+       ! Wait also before copying the masked result or reusing the shared buffer.
+       call MATRIX_wait_cusparse
 
+       if ( present(mask) ) then
+          !$acc kernels
+          !$acc loop independent collapse(3)
+          do j = JS, JE
+          do i = IS, IE
+          do k = KS, KE
+             if ( mask(i,j) ) then
+                ov(k,i,j) = ovl(k,i,j)
+             end if
+          end do
+          end do
+          end do
+          !$acc end kernels
+          !$acc exit data delete(buf)
+       end if
+
+    else
+       ! cuSPARSE gtsv2StridedBatch requires at least 3 rows (issue #3871)
+#endif
     if ( present(mask) ) then
        !$acc kernels
        !$acc loop independent
@@ -801,6 +889,9 @@ contains
        end do
        !$acc end kernels
     end if
+#ifdef USE_CUDALIB
+    end if
+#endif
 
 #else
 

@@ -2,7 +2,7 @@
 !> module Atmosphere / Dynamics Temporal integration
 !!
 !! @par Description
-!!          Temporal integration scheme selecter for dynamical large time step
+!!          Temporal integration scheme selector for dynamical large time step
 !!
 !! @author Team SCALE
 !!
@@ -102,7 +102,7 @@ module scale_atmos_dyn_tinteg_large
        real(RP), intent(in)    :: RFDX(IA-1)
        real(RP), intent(in)    :: RFDY(JA-1)
 
-       real(RP), intent(in)    :: PHI  (KA,IA,JA)           !< geopotential
+       real(RP), intent(in)    :: PHI  (KA,IA,JA)           !< geopotential height
        real(RP), intent(in)    :: GSQRT(KA,IA,JA,I_XYZ_MAX) !< vertical metrics {G}^1/2
        real(RP), intent(in)    :: J13G (KA,IA,JA,I_XYZ_MAX) !< (1,3) element of Jacobian matrix
        real(RP), intent(in)    :: J23G (KA,IA,JA,I_XYZ_MAX) !< (2,3) element of Jacobian matrix
@@ -195,6 +195,9 @@ contains
     use scale_atmos_dyn_tinteg_large_euler, only: &
        ATMOS_DYN_Tinteg_large_euler_setup, &
        ATMOS_DYN_Tinteg_large_euler
+    use scale_atmos_dyn_tinteg_large_rk2, only: &
+       ATMOS_DYN_Tinteg_large_rk2_setup, &
+       ATMOS_DYN_Tinteg_large_rk2
     use scale_atmos_dyn_tinteg_large_rk3, only: &
        ATMOS_DYN_Tinteg_large_rk3_setup, &
        ATMOS_DYN_Tinteg_large_rk3
@@ -208,10 +211,17 @@ contains
        call ATMOS_DYN_Tinteg_large_euler_setup( &
             ATMOS_DYN_Tinteg_large_TYPE )
        ATMOS_DYN_Tinteg_large => ATMOS_DYN_Tinteg_large_euler
-    case( 'RK3' )
+    case( 'RK2' )
+       call ATMOS_DYN_Tinteg_large_rk2_setup( &
+            ATMOS_DYN_Tinteg_large_TYPE )
+       ATMOS_DYN_Tinteg_large => ATMOS_DYN_Tinteg_large_rk2
+    case( 'RK3WS2002' )
        call ATMOS_DYN_Tinteg_large_rk3_setup( &
             ATMOS_DYN_Tinteg_large_TYPE )
        ATMOS_DYN_Tinteg_large => ATMOS_DYN_Tinteg_large_rk3
+    case( 'RK3' ) ! the name until version 5.5 (RK3 of the short time step is another scheme)
+       LOG_ERROR("ATMOS_DYN_Tinteg_large_setup",*) 'RK3 of ATMOS_DYN_TINTEG_LARGE_TYPE was renamed RK3WS2002 (the same scheme). Use RK3WS2002.'
+       call PRC_abort
     case( 'OFF', 'NONE' )
        ! do nothing
     case default

@@ -63,6 +63,12 @@ module mod_atmos_bnd_driver
 
   logical,  public              :: ATMOS_BOUNDARY_UPDATE_FLAG    = .false. !> switch for real case
 
+  ! whether the reference is defined (for the spectral nudging, which nudges toward it in the whole domain)
+  logical,  public              :: ATMOS_BOUNDARY_REF_VELX       = .false. !> reference VELX is set
+  logical,  public              :: ATMOS_BOUNDARY_REF_VELY       = .false. !> reference VELY is set
+  logical,  public              :: ATMOS_BOUNDARY_REF_POTT       = .false. !> reference POTT is set
+  logical,  public              :: ATMOS_BOUNDARY_REF_QV         = .false. !> reference QV is set (QV is a boundary tracer)
+
   !-----------------------------------------------------------------------------
   !
   !++ Private procedure
@@ -178,8 +184,7 @@ contains
   !> Setup
   subroutine ATMOS_BOUNDARY_driver_setup
     use scale_comm_cartesC, only: &
-       COMM_vars8_init, &
-       COMM_vars_group_init
+       COMM_vars8_unbound_init
     use scale_prc, only: &
        PRC_abort
     use scale_const, only: &
@@ -349,11 +354,7 @@ contains
     ! consecutively: one group of IDs that are not bound to the arrays, used by both
     if ( allocated( I_COMM_fillhalo ) ) deallocate( I_COMM_fillhalo )
     allocate( I_COMM_fillhalo(5+BND_QA) )
-    do iq = 1, 5+BND_QA
-       I_COMM_fillhalo(iq) = iq
-       call COMM_vars8_init( 'ATMOS_BOUNDARY_fillhalo', I_COMM_fillhalo(iq) )
-    end do
-    call COMM_vars_group_init( 'ATMOS_BOUNDARY_fillhalo', I_COMM_fillhalo(:) )
+    call COMM_vars8_unbound_init( 'ATMOS_BOUNDARY_fillhalo', 5+BND_QA, I_COMM_fillhalo(:) )
 
     allocate( ATMOS_BOUNDARY_alpha_DENS(KA,IA,JA) )
     allocate( ATMOS_BOUNDARY_alpha_VELZ(KA,IA,JA) )
@@ -496,6 +497,25 @@ contains
     endif
 
     if ( USE_NESTING ) ATMOS_BOUNDARY_UPDATE_FLAG = .true.
+
+    ! the references that are set (the others stay UNDEF): all of them with the lateral boundary
+    ! data and with CONST and INIT, those read from the file with OFFLINE, and none with NONE.
+    ! The reference of each boundary tracer is set except with NONE
+    if ( l_bnd .or. ATMOS_BOUNDARY_TYPE == 'CONST' .or. ATMOS_BOUNDARY_TYPE == 'INIT' ) then
+       ATMOS_BOUNDARY_REF_VELX = .true.
+       ATMOS_BOUNDARY_REF_VELY = .true.
+       ATMOS_BOUNDARY_REF_POTT = .true.
+    elseif ( ATMOS_BOUNDARY_TYPE == 'OFFLINE' ) then
+       ATMOS_BOUNDARY_REF_VELX = ATMOS_BOUNDARY_USE_VELX
+       ATMOS_BOUNDARY_REF_VELY = ATMOS_BOUNDARY_USE_VELY
+       ATMOS_BOUNDARY_REF_POTT = ATMOS_BOUNDARY_USE_PT
+    else
+       ATMOS_BOUNDARY_REF_VELX = .false.
+       ATMOS_BOUNDARY_REF_VELY = .false.
+       ATMOS_BOUNDARY_REF_POTT = .false.
+    end if
+    ATMOS_BOUNDARY_REF_QV = .false.
+    if ( I_QV > 0 ) ATMOS_BOUNDARY_REF_QV = ( l_bnd .or. ATMOS_BOUNDARY_TYPE /= 'NONE' ) .and. BND_IQ(I_QV) > 0
 
 
     !----- report data -----

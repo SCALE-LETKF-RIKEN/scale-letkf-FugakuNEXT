@@ -65,7 +65,7 @@ C-grid において、密度・熱力学変数・水蒸気といったスカラ�
   \begin{tabularx}{150mm}{llXX} \hline
     \rowcolor[gray]{0.9} & \multicolumn{1}{l}{設定名} & \multicolumn{1}{l}{スキーム名} & \\ \hline
     \multicolumn{3}{l}{時間積分スキーム} &  \\ \hline
-    & \multicolumn{1}{l}{\verb|RK3|}       & \multicolumn{2}{l}{Heun 型の3段3次精度のルンゲ・クッタスキーム} \\
+    & \multicolumn{1}{l}{\verb|RK3|}       & \multicolumn{2}{l}{Heun 型の3段3次精度のルンゲ・クッタスキーム(\nmitem{ATMOS_DYN_TINTEG_SHORT_TYPE}のみ)} \\
     & \multicolumn{1}{l}{\verb|RK3WS2002|} & \multicolumn{2}{l}{Wicker and Skamarock (2002) の3段(一般には)2次精度のルンゲ・クッタスキーム} \\
     & \multicolumn{1}{l}{\verb|RK4|}       & \multicolumn{2}{l}{4段4次精度のルンゲ・クッタスキーム} \\
     & \multicolumn{1}{l}{\verb|RK7s6o|}    & \multicolumn{2}{l}{Lawson (1967) の7段6次精度ルンゲ・クッタスキーム(HEVE でのみ利用可)} \\

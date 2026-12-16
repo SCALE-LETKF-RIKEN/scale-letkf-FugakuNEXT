@@ -62,18 +62,28 @@ contains
        CONST_UNDEF
     implicit none
 
-    integer,  intent(in) :: current_line
-    real(RP), intent(in) :: v
+    ! Passed by value: with a reference argument, nvfortran assumes that the
+    ! call may write the checked array, serializes the caller's loops, and in
+    ! a partly filled vector loop places a block barrier that deadlocks (#3498).
+    integer,  value :: current_line
+    real(RP), value :: v
+    !$acc routine seq
     !---------------------------------------------------------------------------
 
-    call PROF_rapstart('Debug', 1)
-
+#ifdef _OPENACC
+    if ( .NOT. ( abs(v) < abs(CONST_UNDEF) ) ) then
+       print *, 'xxx [CHECK] uninitialized value at line:', current_line
+       stop 1
+    end if
+#else
+    ! This scalar check is called for every flux stencil value in debug builds.
+    ! Per-value profiling costs much more than the check itself; the enclosing
+    ! kernels already measure its cost together with the numerical work.
     if ( .NOT. ( abs(v) < abs(CONST_UNDEF) ) ) then
        LOG_ERROR("CHECK",*) 'uninitialized value at line:', current_line
        call abort
     end if
-
-    call PROF_rapend  ('Debug', 1)
+#endif
 
     return
   end subroutine CHECK
@@ -261,13 +271,15 @@ contains
 
 #ifdef _OPENACC
     if ( acc_is_present(var) ) then ! only if var is present on device
-       !$acc data present(var) create(zero:invalid_value)
+       !$acc data copyin(var) create(invalid_value)
        ! copyin uses the device copy if mask is present on the device, and
        ! copies it from the host otherwise
        !$acc data copyin(mask) if(present(mask))
 
        ! First pass: count invalid values using reduction
+       !$acc kernels
        invalid_value = 0
+       !$acc end kernels
        if ( present(mask) ) then
           !$acc parallel
           !$acc loop gang vector collapse(3) reduction(+:invalid_value)

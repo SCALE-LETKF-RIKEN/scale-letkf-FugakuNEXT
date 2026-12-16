@@ -661,7 +661,7 @@ contains
     ATMOS_GRID_CARTESC_REAL_AREAZXY_X(:,:,:) = 0.0_RP
     ATMOS_GRID_CARTESC_REAL_AREAZUV_Y(:,:,:) = 0.0_RP
     ATMOS_GRID_CARTESC_REAL_AREAXV   (:,:)   = 0.0_RP
-    ATMOS_GRID_CARTESC_REAL_AREAZUV_Y(:,:,:) = 0.0_RP
+    ATMOS_GRID_CARTESC_REAL_AREAZUV_X(:,:,:) = 0.0_RP
     ATMOS_GRID_CARTESC_REAL_AREAZXY_Y(:,:,:) = 0.0_RP
 
     ATMOS_GRID_CARTESC_REAL_TOTAREA         = 0.0_RP
@@ -724,6 +724,8 @@ contains
                             AREAUV(:,1:JS-1)  = UNDEF
                             AREAUV(:,JE+1:JA) = UNDEF
 #endif
+    ! exchange on the device when the device is used; the host copy is updated after the exchange
+    !$acc update device(ATMOS_GRID_CARTESC_REAL_AREA, ATMOS_GRID_CARTESC_REAL_AREAXV, ATMOS_GRID_CARTESC_REAL_AREAUY)
     call COMM_vars8( ATMOS_GRID_CARTESC_REAL_AREA  (:,:), 1 )
     call COMM_vars8( ATMOS_GRID_CARTESC_REAL_AREAXV(:,:), 2 )
     call COMM_vars8( ATMOS_GRID_CARTESC_REAL_AREAUY(:,:), 3 )
@@ -777,7 +779,7 @@ contains
     call COMM_wait( ATMOS_GRID_CARTESC_REAL_AREAXV(:,:), 2 )
     call COMM_wait( ATMOS_GRID_CARTESC_REAL_AREAUY(:,:), 3 )
     call COMM_wait(                         AREAUV(:,:), 4 )
-    !$acc update device(ATMOS_GRID_CARTESC_REAL_AREA, ATMOS_GRID_CARTESC_REAL_AREAXV, ATMOS_GRID_CARTESC_REAL_AREAUY) async
+    !$acc update host(ATMOS_GRID_CARTESC_REAL_AREA, ATMOS_GRID_CARTESC_REAL_AREAXV, ATMOS_GRID_CARTESC_REAL_AREAUY)
 
 
     !$omp parallel do collapse(2)

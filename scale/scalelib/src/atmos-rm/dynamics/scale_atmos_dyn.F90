@@ -1,9 +1,9 @@
 !-------------------------------------------------------------------------------
-!> module Atmosphere / Dynamics FENT + FCT
+!> module Atmosphere / Dynamics driver
 !!
 !! @par Description
 !!          Dynamical core for Atmospheric process
-!!          Full explicit, no terrain + tracer FCT limiter
+!!          Driver
 !!
 !! @author Team SCALE
 !!
@@ -15,6 +15,7 @@ module scale_atmos_dyn
   !
   !++ used modules
   !
+  use, intrinsic :: iso_fortran_env, only: int64
   use scale_precision
   use scale_io
   use scale_prof
@@ -67,6 +68,8 @@ module scale_atmos_dyn
 
   real(RP), private, allocatable :: num_diff  (:,:,:,:,:)
   real(RP), private, allocatable :: num_diff_q(:,:,:,:)
+  logical, private              :: num_diff_used
+  logical, private              :: num_diff_q_used
   real(RP), private, allocatable :: wdamp_coef(:)         ! coefficient for Rayleigh damping of w
 
   logical,  private              :: DYN_NONE
@@ -75,6 +78,10 @@ module scale_atmos_dyn
 contains
   !-----------------------------------------------------------------------------
   !> Setup
+  !! DENS, MOMZ, MOMX, MOMY, RHOT, QTRC and PROG are registered for the persistent communication
+  !! (COMM_vars8_init): they must stay allocated and at the same address until the persistent
+  !! variables are released (ATMOS_DYN_finalize). Give them the TARGET attribute if they are
+  !! allocatable (see COMM_vars_init).
   subroutine ATMOS_DYN_setup( &
        DYN_Tinteg_Short_TYPE,        &
        DYN_Tinteg_Tracer_TYPE,       &
@@ -92,8 +99,10 @@ contains
        CORIOLIS, MAPF, GSQRT,        &
        wdamp_tau,                    &
        wdamp_height,                 &
-       FZ,                           &
-       none                          )
+       CZ, FZ,                       &
+       DTSEC, DTSEC_DYN,             &
+       none,                         &
+       J33G, J13G, J23G              )
     use scale_prc, only: &
        PRC_abort
     use scale_prc_cartesC, only: &
@@ -127,6 +136,8 @@ contains
        ATMOS_DYN_FVM_flux_setup
     use scale_atmos_dyn_fvm_metric, only: &
        ATMOS_DYN_FVM_metric_setup
+    use scale_atmos_dyn_fvm_metric_massflux, only: &
+       ATMOS_DYN_FVM_metric_massflux_setup
     use scale_spnudge, only: &
        SPNUDGE_setup
 #ifdef USE_CUDALIB
@@ -164,14 +175,19 @@ contains
     real(RP),          intent(in)    :: GSQRT(KA,IA,JA,I_XYZ_MAX)
     real(RP),          intent(in)    :: wdamp_tau
     real(RP),          intent(in)    :: wdamp_height
+    real(RP),          intent(in)    :: CZ(KA)
     real(RP),          intent(in)    :: FZ(0:KA)
+    real(RP),          intent(in)    :: DTSEC
+    real(RP),          intent(in)    :: DTSEC_dyn
     logical, optional, intent(in)    :: none
+    real(RP),         optional, intent(in) :: J33G               !< (3,3) element of the Jacobian matrix (required with the FVM dynamical cores)
+    real(RP),         optional, intent(in) :: J13G(KA,IA,JA,I_XYZ_MAX) !< (1,3) element of the Jacobian matrix (required with the FVM dynamical cores)
+    real(RP),         optional, intent(in) :: J23G(KA,IA,JA,I_XYZ_MAX) !< (2,3) element of the Jacobian matrix (required with the FVM dynamical cores)
 
     integer :: iv, iq
 #ifdef USE_CUDALIB
     integer :: istat
 #endif
-    logical :: metric_full
     !---------------------------------------------------------------------------
 
     DYN_NONE = .false.
@@ -193,11 +209,11 @@ contains
        allocate( num_diff_q(KA,IA,JA,3)   )
        allocate( wdamp_coef(KA)           )
        !$acc enter data create(num_diff, num_diff_q, wdamp_coef)
-       ! always initialize to zero; reused as-is when ND_COEF / ND_COEF_Q == 0
+       ! initialize to zero; clear again when numerical diffusion is disabled after use
 #ifdef USE_CUDALIB
        ! index calculation causes a significant drop in performance, since num_diff is a 5D array
        !$acc host_data use_device(num_diff)
-       istat = cudaMemset(num_diff, 0.0_RP, int(KA,8)*IA*JA*5*3)
+       istat = cudaMemset(num_diff, 0.0_RP, int(KA,int64)*IA*JA*5*3)
        !$acc end host_data
        if ( istat /= cudaSuccess ) then
           LOG_ERROR("ATMOS_DYN_setup",*)'cudaMemset for num_diff failed'
@@ -206,7 +222,7 @@ contains
           call PRC_abort
        endif
        !$acc host_data use_device(num_diff_q)
-       istat = cudaMemset(num_diff_q, 0.0_RP, int(KA,8)*IA*JA*3)
+       istat = cudaMemset(num_diff_q, 0.0_RP, int(KA,int64)*IA*JA*3)
        !$acc end host_data
        if ( istat /= cudaSuccess ) then
           LOG_ERROR("ATMOS_DYN_setup",*)'cudaMemset for num_diff_q failed'
@@ -223,21 +239,24 @@ contains
        !$omp end parallel workshare
 #endif
 
+       num_diff_used   = .false.
+       num_diff_q_used = .false.
+
        call ATMOS_DYN_FVM_flux_setup     ( DYN_FVM_FLUX_TYPE,            & ! [IN]
                                            DYN_FVM_FLUX_TYPE_TRACER      ) ! [IN]
-
-       ! the full set of the metric coefficients is used only by HEVE and HEVI
-       select case( DYN_Tstep_Short_TYPE )
-       case( 'FVM-HEVE', 'HEVE', 'FVM-HEVI', 'HEVI' )
-          metric_full = .true.
-       case default
-          metric_full = .false.
-       end select
        call ATMOS_DYN_FVM_metric_setup   ( CORIOLIS, MAPF, GSQRT,        & ! [IN]
                                            CDZ,                          & ! [IN]
-                                           RCDX, RCDY, RFDX, RFDY,       & ! [IN]
-                                           metric_full                   ) ! [IN]
-
+                                           RCDX, RCDY, RFDX, RFDY        ) ! [IN]
+       ! the metric of the mass-flux form: the FVM dynamical cores integrate the new variables
+       if ( .not. ( present(J33G) .and. present(J13G) .and. present(J23G) ) ) then
+          LOG_ERROR("ATMOS_DYN_setup",*) 'J33G, J13G and J23G are required with the FVM dynamical cores'
+          call PRC_abort
+       end if
+       call ATMOS_DYN_FVM_metric_massflux_setup( GSQRT, MAPF,           & ! [IN]
+                                                 CDZ, CDX, CDY,         & ! [IN]
+                                                 FDZ, FDX, FDY,         & ! [IN]
+                                                 PRC_TwoD,              & ! [IN]
+                                                 J33G, J13G, J23G       ) ! [IN]
        call ATMOS_DYN_tstep_short_setup
 
        call ATMOS_DYN_tstep_tracer_setup ( DYN_Tstep_Tracer_TYPE         ) ! [IN]
@@ -253,21 +272,22 @@ contains
        call ATMOS_DYN_Tinteg_large_setup ( DYN_Tinteg_Large_TYPE  ) ! [IN]
 
        ! numerical diffusion
-       call ATMOS_DYN_FVM_numfilter_setup( num_diff, num_diff_q,     & ! [INOUT]
-                                        CDZ, CDX, CDY, FDZ, FDX, FDY ) ! [IN]
+       call ATMOS_DYN_FVM_numfilter_setup( num_diff, num_diff_q,      & ! [INOUT]
+                                        CDZ, CDX, CDY, FDZ, FDX, FDY, & ! [IN]
+                                        CZ, FZ                        ) ! [IN]
 
        ! sponge layer
        call ATMOS_DYN_wdamp_setup( wdamp_coef(:),           & ! [INOUT]
-                                   wdamp_tau, wdamp_height, & ! [IN]
-                                   FZ(:)                    ) ! [IN]
+                                  wdamp_tau, wdamp_height, & ! [IN]
+                                  FZ(:)                    ) ! [IN]
 
        ! setup for spectral nudging
-       call SPNUDGE_setup( KA, KS, KE, IA, IS, IE, JA, JS, JE )
+       call SPNUDGE_setup( KA, KS, KE, IA, IS, IE, JA, JS, JE, DYN_Tstep_Large_TYPE )
 
 
     else
 
-       ! set at every setup: COMM_vars8_init replaces them with the persistent IDs
+       ! COMM_vars8_init overwrites the ID, so set it again for the next bulk-job iteration
        I_COMM_DENS = 1
        I_COMM_MOMZ = 2
        I_COMM_MOMX = 3
@@ -309,10 +329,14 @@ contains
        COMM_vars_finalize
     use scale_atmos_dyn_fvm_metric, only: &
        ATMOS_DYN_FVM_metric_finalize
+    use scale_atmos_dyn_fvm_metric_massflux, only: &
+       ATMOS_DYN_FVM_metric_massflux_finalize
     use scale_atmos_dyn_tstep_large, only: &
        ATMOS_DYN_Tstep_large_finalize
     use scale_atmos_dyn_tinteg_short, only: &
        ATMOS_DYN_Tinteg_short_finalize
+    use scale_atmos_dyn_tstep_short, only: &
+       ATMOS_DYN_Tstep_short_finalize
     use scale_atmos_dyn_tinteg_tracer, only: &
        ATMOS_DYN_Tinteg_tracer_finalize
     use scale_atmos_dyn_fvm_numfilter, only: &
@@ -328,22 +352,21 @@ contains
 
     if ( .NOT. DYN_NONE ) then
 
-       call ATMOS_DYN_FVM_metric_finalize
+      call ATMOS_DYN_Tstep_large_finalize
 
-       call ATMOS_DYN_Tstep_large_finalize
+        call ATMOS_DYN_FVM_metric_finalize
+        call ATMOS_DYN_FVM_metric_massflux_finalize ! nothing is done if it is not set up
+        call ATMOS_DYN_Tinteg_short_finalize
+        call ATMOS_DYN_Tstep_short_finalize
+        call ATMOS_DYN_Tinteg_tracer_finalize
+        call ATMOS_DYN_FVM_numfilter_finalize
 
-       call ATMOS_DYN_Tinteg_short_finalize
+      call SPNUDGE_finalize
 
-       call ATMOS_DYN_Tinteg_tracer_finalize
-
-       call ATMOS_DYN_FVM_numfilter_finalize
-
-       call SPNUDGE_finalize
-
-       !$acc exit data delete(num_diff, num_diff_q, wdamp_coef)
-       deallocate( num_diff   )
-       deallocate( num_diff_q )
-       deallocate( wdamp_coef )
+      !$acc exit data delete(num_diff, num_diff_q, wdamp_coef)
+      deallocate( num_diff   )
+      deallocate( num_diff_q )
+      deallocate( wdamp_coef )
     end if
 
     return
@@ -514,7 +537,7 @@ contains
        !$acc kernels async
        do j = JS, JE
        do i = IS, IE
-       do k = KS, KE
+       do k = KS, KE-1 ! MOMZ(KE) is at the top boundary
           MOMZ(k,i,j) = MOMZ(k,i,j) + MOMZ_tp(k,i,j) * dt
        enddo
        enddo
@@ -615,6 +638,25 @@ contains
 
     call PROF_rapstart("DYN_Tinteg", 2)
 
+    ! Disabling diffusion must also discard the fluxes of an earlier call (issue #3614).
+    ! Clear only after use, so runs with fixed zero coefficients do not clear every step.
+    if ( ND_COEF <= 0.0_RP .and. num_diff_used ) then
+       !$omp parallel workshare
+       !$acc kernels
+       num_diff(:,:,:,:,:) = 0.0_RP
+       !$acc end kernels
+       !$omp end parallel workshare
+    endif
+    if ( ND_COEF_Q <= 0.0_RP .and. num_diff_q_used ) then
+       !$omp parallel workshare
+       !$acc kernels
+       num_diff_q(:,:,:,:) = 0.0_RP
+       !$acc end kernels
+       !$omp end parallel workshare
+    endif
+    num_diff_used   = ND_COEF   > 0.0_RP
+    num_diff_q_used = ND_COEF_Q > 0.0_RP
+
     !$acc data copy(DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, PROG) &
     !$acc      copyin(DENS_tp, MOMZ_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOQ_tp, &
     !$acc             CORIOLIS, &
@@ -649,7 +691,7 @@ contains
                                  DAMP_VELY,       DAMP_POTT,       DAMP_QTRC,          & ! [IN]
                                  DAMP_alpha_DENS, DAMP_alpha_VELZ, DAMP_alpha_VELX,    & ! [IN]
                                  DAMP_alpha_VELY, DAMP_alpha_POTT, DAMP_alpha_QTRC,    & ! [IN]
-                                 MFLUX_OFFSET_X, MFLUX_OFFSET_Y,                       & ! [IN]
+                                 MFLUX_OFFSET_X, MFLUX_OFFSET_Y,                       & ! [IN] 
                                  wdamp_coef, divdmp_coef,                              & ! [IN]
                                  FLAG_TRACER_SPLIT_TEND,                               & ! [IN]
                                  FLAG_FCT_MOMENTUM, FLAG_FCT_T, FLAG_FCT_TRACER,       & ! [IN]
@@ -657,6 +699,45 @@ contains
                                  USE_AVERAGE,                                          & ! [IN]
                                  I_QV,                                                 & ! [IN]
                                  DTSEC, DTSEC_DYN                                      ) ! [IN]
+
+    ! The averages are accumulated only on local cells (and physical boundaries).
+    ! Exchange them separately: persistent prognostic requests refer to other arrays.
+    if ( USE_AVERAGE ) then
+       !$omp parallel do private(k,i,j) OMP_SCHEDULE_ collapse(2)
+       !$acc kernels async
+       !$acc loop independent collapse(2)
+       do j = JSB, JEB
+       do i = ISB, IEB
+          !$acc loop seq
+          do k = 1, KS-1
+             DENS_av(k,i,j) = DENS_av(KS,i,j)
+             MOMZ_av(k,i,j) = 0.0_RP
+             MOMX_av(k,i,j) = MOMX_av(KS,i,j)
+             MOMY_av(k,i,j) = MOMY_av(KS,i,j)
+             RHOT_av(k,i,j) = RHOT_av(KS,i,j)
+          end do
+          !$acc loop seq
+          do k = KE+1, KA
+             DENS_av(k,i,j) = DENS_av(KE,i,j)
+             MOMZ_av(k,i,j) = 0.0_RP
+             MOMX_av(k,i,j) = MOMX_av(KE,i,j)
+             MOMY_av(k,i,j) = MOMY_av(KE,i,j)
+             RHOT_av(k,i,j) = RHOT_av(KE,i,j)
+          end do
+       enddo
+       enddo
+       !$acc end kernels
+       call COMM_vars8( DENS_av, 1 )
+       call COMM_vars8( MOMZ_av, 2 )
+       call COMM_vars8( MOMX_av, 3 )
+       call COMM_vars8( MOMY_av, 4 )
+       call COMM_vars8( RHOT_av, 5 )
+       call COMM_wait ( DENS_av, 1, .false. )
+       call COMM_wait ( MOMZ_av, 2, .false. )
+       call COMM_wait ( MOMX_av, 3, .false. )
+       call COMM_wait ( MOMY_av, 4, .false. )
+       call COMM_wait ( RHOT_av, 5, .false. )
+    endif
 
     !$acc wait
     call PROF_rapend  ("DYN_Tinteg", 2)

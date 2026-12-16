@@ -58,6 +58,7 @@ module scale_atmos_dyn_tinteg_short_rk4
   !
   !++ Private parameters & variables
   !
+  real(RP), parameter :: R6 = 1.0_RP / 6.0_RP
   real(RP), private, allocatable :: DENS_RK1(:,:,:) ! prognostic variables (registers for stage2)
   real(RP), private, allocatable :: MOMZ_RK1(:,:,:)
   real(RP), private, allocatable :: MOMX_RK1(:,:,:)
@@ -83,6 +84,10 @@ module scale_atmos_dyn_tinteg_short_rk4
   integer :: I_COMM_MOMX_RK1 = 3
   integer :: I_COMM_MOMY_RK1 = 4
   integer :: I_COMM_RHOT_RK1 = 5
+  integer :: I_COMM_VEL_RK1(2)
+  integer :: I_COMM_VEL_RK2(2)
+  integer :: I_COMM_VEL_RK3(2)
+  integer :: nvel = 0 ! number of the velocities exchanged with the state of a stage (ATMOS_DYN_FVM_velocity_stage_init)
   integer, allocatable :: I_COMM_PROG_RK1(:)
 
   integer :: I_COMM_DENS_RK2 = 1
@@ -112,6 +117,8 @@ contains
     use scale_comm_cartesC, only: &
        COMM_vars8_init, &
        COMM_vars_group_init
+    use scale_atmos_dyn_fvm_velocity, only: &
+       ATMOS_DYN_FVM_velocity_stage_init
     implicit none
 
     character(len=*) :: tinteg_type
@@ -167,10 +174,12 @@ contains
        I_COMM_PROG_RK1(iv) = 5 + iv
        call COMM_vars8_init( 'PROG_RK1', PROG_RK1(:,:,:,iv), I_COMM_PROG_RK1(iv) )
     enddo
-    ! the variables of the stage are posted consecutively (ATMOS_DYN_tinteg_short_rk4), and then
+    ! the variables of the stage (and the velocities for the next stage) are posted consecutively (ATMOS_DYN_tinteg_short_rk4), and then
     ! PROG after them: two groups (COMM_vars_group_init)
+    call ATMOS_DYN_FVM_velocity_stage_init( 5 + VA, I_COMM_VEL_RK1, nvel )
     call COMM_vars_group_init( 'DYN_RK4_stage1', &
-                               [ I_COMM_DENS_RK1, I_COMM_MOMZ_RK1, I_COMM_MOMX_RK1, I_COMM_MOMY_RK1, I_COMM_RHOT_RK1 ] )
+                               [ I_COMM_DENS_RK1, I_COMM_MOMZ_RK1, I_COMM_MOMX_RK1, I_COMM_MOMY_RK1, I_COMM_RHOT_RK1, &
+                                 I_COMM_VEL_RK1(1:nvel) ] )
     call COMM_vars_group_init( 'DYN_RK4_stage1_PROG', I_COMM_PROG_RK1(1:VA) )
 
     I_COMM_DENS_RK2 = 1
@@ -187,10 +196,12 @@ contains
        I_COMM_PROG_RK2(iv) = 5 + iv
        call COMM_vars8_init( 'PROG_RK2', PROG_RK2(:,:,:,iv), I_COMM_PROG_RK2(iv) )
     enddo
-    ! the variables of the stage are posted consecutively (ATMOS_DYN_tinteg_short_rk4), and then
+    ! the variables of the stage (and the velocities for the next stage) are posted consecutively (ATMOS_DYN_tinteg_short_rk4), and then
     ! PROG after them: two groups (COMM_vars_group_init)
+    call ATMOS_DYN_FVM_velocity_stage_init( 5 + VA, I_COMM_VEL_RK2, nvel )
     call COMM_vars_group_init( 'DYN_RK4_stage2', &
-                               [ I_COMM_DENS_RK2, I_COMM_MOMZ_RK2, I_COMM_MOMX_RK2, I_COMM_MOMY_RK2, I_COMM_RHOT_RK2 ] )
+                               [ I_COMM_DENS_RK2, I_COMM_MOMZ_RK2, I_COMM_MOMX_RK2, I_COMM_MOMY_RK2, I_COMM_RHOT_RK2, &
+                                 I_COMM_VEL_RK2(1:nvel) ] )
     call COMM_vars_group_init( 'DYN_RK4_stage2_PROG', I_COMM_PROG_RK2(1:VA) )
 
     I_COMM_DENS_RK3 = 1
@@ -207,10 +218,12 @@ contains
        I_COMM_PROG_RK3(iv) = 5 + iv
        call COMM_vars8_init( 'PROG_RK3', PROG_RK3(:,:,:,iv), I_COMM_PROG_RK3(iv) )
     enddo
-    ! the variables of the stage are posted consecutively (ATMOS_DYN_tinteg_short_rk4), and then
+    ! the variables of the stage (and the velocities for the next stage) are posted consecutively (ATMOS_DYN_tinteg_short_rk4), and then
     ! PROG after them: two groups (COMM_vars_group_init)
+    call ATMOS_DYN_FVM_velocity_stage_init( 5 + VA, I_COMM_VEL_RK3, nvel )
     call COMM_vars_group_init( 'DYN_RK4_stage3', &
-                               [ I_COMM_DENS_RK3, I_COMM_MOMZ_RK3, I_COMM_MOMX_RK3, I_COMM_MOMY_RK3, I_COMM_RHOT_RK3 ] )
+                               [ I_COMM_DENS_RK3, I_COMM_MOMZ_RK3, I_COMM_MOMX_RK3, I_COMM_MOMY_RK3, I_COMM_RHOT_RK3, &
+                                 I_COMM_VEL_RK3(1:nvel) ] )
     call COMM_vars_group_init( 'DYN_RK4_stage3_PROG', I_COMM_PROG_RK3(1:VA) )
 
     DENS_RK1(:,:,:) = UNDEF
@@ -276,7 +289,7 @@ contains
   !> RK3
   subroutine ATMOS_DYN_tinteg_short_rk4( &
        DENS, MOMZ, MOMX, MOMY, RHOT, PROG,      &
-       mflx_hi,  tflx_hi,                       &
+       mflx_hi,  tflx_hi,  momflx_hi,           &
        DENS_t, MOMZ_t, MOMX_t, MOMY_t, RHOT_t,  &
        DPRES0, RT2P, CORIOLI,                   &
        num_diff, wdamp_coef, divdmp_coef, DDIV, &
@@ -285,16 +298,20 @@ contains
        CDZ, FDZ, FDX, FDY,                      &
        RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,      &
        PHI, GSQRT, J13G, J23G, J33G, MAPF,      &
-       REF_pres, REF_dens,                      &
+       REF_dens, REF_rhot,                      &
        BND_W, BND_E, BND_S, BND_N, TwoD,        &
-       dt                                       )
+       dt, hist_momflx                          )
     use scale_comm_cartesC, only: &
        COMM_vars8, &
        COMM_wait
+    use scale_atmos_dyn_fvm_velocity, only: &
+       ATMOS_DYN_FVM_velocity_stage_post, &
+       ATMOS_DYN_FVM_velocity_stage_wait
     use scale_atmos_dyn_tstep_short, only: &
        ATMOS_DYN_tstep => ATMOS_DYN_Tstep_short
     use scale_atmos_dyn_common, only: &
-       ATMOS_DYN_Copy_boundary
+       ATMOS_DYN_Copy_boundary, &
+       ATMOS_DYN_accumulate_momflx
     implicit none
 
     real(RP), intent(inout) :: DENS(KA,IA,JA)
@@ -306,6 +323,7 @@ contains
 
     real(RP), intent(inout) :: mflx_hi(KA,IA,JA,3)
     real(RP), intent(out)   :: tflx_hi(KA,IA,JA,3)
+    real(RP), intent(out)   :: momflx_hi(KA,IA,JA,3,3)
 
     real(RP), intent(in)    :: DENS_t(KA,IA,JA)
     real(RP), intent(in)    :: MOMZ_t(KA,IA,JA)
@@ -343,8 +361,8 @@ contains
     real(RP), intent(in)    :: J33G                      !< (3,3) element of Jacobian matrix
     real(RP), intent(in)    :: MAPF (IA,JA,2,I_XY_MAX)   !< map factor
 
-    real(RP), intent(in)    :: REF_pres(KA,IA,JA)   !< reference pressure
-    real(RP), intent(in)    :: REF_dens(KA,IA,JA)
+    real(RP), intent(in)    :: REF_dens(KA,IA,JA)   !< reference density
+    real(RP), intent(in)    :: REF_rhot(KA,IA,JA)
 
     logical,  intent(in)    :: BND_W
     logical,  intent(in)    :: BND_E
@@ -353,6 +371,7 @@ contains
     logical,  intent(in)    :: TwoD
 
     real(RP), intent(in)    :: dt
+    logical,  intent(in)    :: hist_momflx
 
     real(RP) :: DENS0(KA,IA,JA)
     real(RP) :: MOMZ0(KA,IA,JA)
@@ -363,10 +382,16 @@ contains
 
     real(RP) :: mflx_hi_RK(KA,IA,JA,3,3)
     real(RP) :: tflx_hi_RK(KA,IA,JA,3,3)
+    real(RP) :: momflx_hi_sum(KA,IA,JA,3,3)
 
     real(RP) :: dtrk
+    real(RP) :: divdmp_rk ! the coefficient of the divergence damping given to the short step of the stage
 
-    integer  :: i, j, k, iv, n
+    integer  :: i, j, k, iv
+    integer  :: jeb_x ! the last row of the held faces in x (JE+1 with the neighbour's, in 3-D)
+    integer  :: ieb_y ! the last column of the held faces in y (IE+1 with the neighbour's)
+    integer  :: iex   ! the last column of MOMX updated by the short step (IE-1 at the eastern boundary)
+    integer  :: jey   ! the last row of MOMY updated by the short step (JE-1 at the northern boundary)
     !---------------------------------------------------------------------------
 
     call PROF_rapstart("DYN_RK4_Prep",3)
@@ -377,8 +402,10 @@ contains
     !$acc             DPRES0, RT2P, CORIOLI, num_diff, wdamp_coef, DDIV, &
     !$acc             CDZ, FDZ, FDX, FDY, RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY, &
     !$acc             PHI, GSQRT, J13G, J23G, MAPF, &
-    !$acc             REF_pres, REF_dens) &
+    !$acc             REF_dens, REF_rhot) &
     !$acc      create(DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, PROG0, mflx_hi_RK, tflx_hi_RK)
+
+    !$acc data copyout(momflx_hi) create(momflx_hi_sum) if(hist_momflx)
 
 #ifdef DEBUG
     !$acc kernels async
@@ -442,9 +469,20 @@ contains
     !$acc end kernels
     end if
 
+    ! the held faces, and those of the neighbour process in the halo toward it (set_lateral_mass_flux)
+    if ( ( .not. BND_N ) .and. ( .not. TwoD ) ) then
+       jeb_x = JE + 1
+    else
+       jeb_x = JE
+    end if
+    if ( ( .not. BND_E ) .and. ( .not. TwoD ) ) then
+       ieb_y = IE + 1
+    else
+       ieb_y = IE
+    end if
     if ( BND_W .and. (.not. TwoD) ) then
        !$acc kernels async
-       do j = JS, JE
+       do j = JS, jeb_x
        do k = KS, KE
           mflx_hi_RK(k,IS-1,j,2,:) = mflx_hi(k,IS-1,j,2)
        end do
@@ -453,7 +491,7 @@ contains
     end if
     if ( BND_E .and. (.not. TwoD) ) then
        !$acc kernels async
-       do j = JS, JE
+       do j = JS, jeb_x
        do k = KS, KE
           mflx_hi_RK(k,IE,j,2,:) = mflx_hi(k,IE,j,2)
        end do
@@ -462,7 +500,7 @@ contains
     end if
     if ( BND_S ) then
        !$acc kernels async
-       do i = IS, IE
+       do i = IS, ieb_y
        do k = KS, KE
           mflx_hi_RK(k,i,JS-1,3,:) = mflx_hi(k,i,JS-1,3)
        end do
@@ -471,12 +509,25 @@ contains
     end if
     if ( BND_N ) then
        !$acc kernels async
-       do i = IS, IE
+       do i = IS, ieb_y
        do k = KS, KE
           mflx_hi_RK(k,i,JE,3,:) = mflx_hi(k,i,JE,3)
        end do
        end do
        !$acc end kernels
+    end if
+
+    ! the held faces MOMX(IE) and MOMY(JE) at the lateral boundaries are not written by the short step
+    ! (intent(out)); they are not combined below but set by Copy_boundary
+    if ( BND_E .and. (.not. TwoD) ) then
+       iex = IE - 1
+    else
+       iex = IE
+    end if
+    if ( BND_N ) then
+       jey = JE - 1
+    else
+       jey = JE
     end if
 
     call PROF_rapend  ("DYN_RK4_Prep",3)
@@ -489,28 +540,36 @@ contains
 
     call PROF_rapstart("DYN_RK4",3)
 
+    ! The divergence damping is the tendency divdmp_coef dx**2 / dt grad(DDIV) of the short time step dt in every stage
+    ! (DDIV is fixed over the stages), so that it damps by divdmp_coef per short step with every short time integrator
+    ! (issue #3999). The short step adds its coefficient times dx**2 grad(DDIV) at each call, whatever its time step:
+    ! the stage of the time step dtrk is given divdmp_coef * dtrk / dt.
     dtrk = dt / 2.0_RP
+    divdmp_rk = divdmp_coef * 0.5_RP
 
-    ! Complete the snapshots before synchronous short-step implementations read them.
+    ! Short-step implementations can read the snapshots with synchronous kernels.
+    ! Complete their initialization before dispatching the first RK stage.
     !$acc wait
-
     call ATMOS_DYN_tstep( DENS_RK1, MOMZ_RK1, MOMX_RK1, MOMY_RK1, RHOT_RK1, & ! [OUT]
                           PROG_RK1,                                         & ! [OUT]
                           mflx_hi_RK(:,:,:,:,1), tflx_hi_RK(:,:,:,:,1),     & ! [INOUT,OUT]
+                          momflx_hi,                                        & ! [OUT]
                           DENS0,    MOMZ0,    MOMX0,    MOMY0,    RHOT0,    & ! [IN]
                           DENS,     MOMZ,     MOMX,     MOMY,     RHOT,     & ! [IN]
                           DENS_t,   MOMZ_t,   MOMX_t,   MOMY_t,   RHOT_t,   & ! [IN]
                           PROG0, PROG,                                      & ! [IN]
                           DPRES0, RT2P, CORIOLI,                            & ! [IN]
-                          num_diff, wdamp_coef, divdmp_coef, DDIV,          & ! [IN]
+                          num_diff, wdamp_coef, divdmp_rk,   DDIV,          & ! [IN]
                           FLAG_FCT_MOMENTUM, FLAG_FCT_T,                    & ! [IN]
                           FLAG_FCT_ALONG_STREAM,                            & ! [IN]
                           CDZ, FDZ, FDX, FDY,                               & ! [IN]
                           RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,               & ! [IN]
                           PHI, GSQRT, J13G, J23G, J33G, MAPF,               & ! [IN]
-                          REF_pres, REF_dens,                               & ! [IN]
+                          REF_dens, REF_rhot,                               & ! [IN]
                           BND_W, BND_E, BND_S, BND_N, TwoD,                 & ! [IN]
-                          dtrk, .false.                                     ) ! [IN]
+                          dtrk, dt, .false., hist_momflx                    ) ! [IN]
+
+    if ( hist_momflx ) call ATMOS_DYN_accumulate_momflx( momflx_hi_sum, momflx_hi, 1.0_RP, .true. )
 
     call PROF_rapend  ("DYN_RK4",3)
     call PROF_rapstart("DYN_RK4_BND",3)
@@ -528,15 +587,20 @@ contains
     call COMM_vars8( MOMX_RK1(:,:,:), I_COMM_MOMX_RK1 )
     call COMM_vars8( MOMY_RK1(:,:,:), I_COMM_MOMY_RK1 )
     call COMM_vars8( RHOT_RK1(:,:,:), I_COMM_RHOT_RK1 )
+    if ( nvel > 0 ) call ATMOS_DYN_FVM_velocity_stage_post( MOMX_RK1, MOMY_RK1, DENS_RK1, & ! [IN]
+                                                            FDX, FDY,                     & ! [IN]
+                                                            BND_W, BND_E, BND_S, BND_N,   & ! [IN]
+                                                            I_COMM_VEL_RK1                ) ! [IN]
     do iv = 1, VA
        call COMM_vars8( PROG_RK1(:,:,:,iv), I_COMM_PROG_RK1(iv) )
     enddo
 
-    call COMM_wait ( DENS_RK1(:,:,:), I_COMM_DENS_RK1, .false. )
-    call COMM_wait ( MOMZ_RK1(:,:,:), I_COMM_MOMZ_RK1, .false. )
-    call COMM_wait ( MOMX_RK1(:,:,:), I_COMM_MOMX_RK1, .false. )
-    call COMM_wait ( MOMY_RK1(:,:,:), I_COMM_MOMY_RK1, .false. )
-    call COMM_wait ( RHOT_RK1(:,:,:), I_COMM_RHOT_RK1, .false. )
+    call COMM_wait ( DENS_RK1(:,:,:), I_COMM_DENS_RK1, .false., async=.true. )
+    call COMM_wait ( MOMZ_RK1(:,:,:), I_COMM_MOMZ_RK1, .false., async=.true. )
+    call COMM_wait ( MOMX_RK1(:,:,:), I_COMM_MOMX_RK1, .false., async=.true. )
+    call COMM_wait ( MOMY_RK1(:,:,:), I_COMM_MOMY_RK1, .false., async=.true. )
+    call COMM_wait ( RHOT_RK1(:,:,:), I_COMM_RHOT_RK1, .false., async=(nvel>0) )
+    if ( nvel > 0 ) call ATMOS_DYN_FVM_velocity_stage_wait( I_COMM_VEL_RK1 ) ! [IN]
     do iv = 1, VA
        call COMM_wait ( PROG_RK1(:,:,:,iv), I_COMM_PROG_RK1(iv), .false. )
     enddo
@@ -546,24 +610,28 @@ contains
     call PROF_rapstart("DYN_RK4",3)
 
     dtrk = dt / 2.0_RP
+    divdmp_rk = divdmp_coef * 0.5_RP
 
     call ATMOS_DYN_tstep( DENS_RK2, MOMZ_RK2, MOMX_RK2, MOMY_RK2, RHOT_RK2, & ! [OUT]
                           PROG_RK2,                                         & ! [OUT]
                           mflx_hi_RK(:,:,:,:,2), tflx_hi_RK(:,:,:,:,2),     & ! [INOUT,OUT]
+                          momflx_hi,                                        & ! [OUT]
                           DENS0,    MOMZ0,    MOMX0,    MOMY0,    RHOT0,    & ! [IN]
                           DENS_RK1, MOMZ_RK1, MOMX_RK1, MOMY_RK1, RHOT_RK1, & ! [IN]
                           DENS_t,   MOMZ_t,   MOMX_t,   MOMY_t,   RHOT_t,   & ! [IN]
                           PROG0, PROG_RK1,                                  & ! [IN]
                           DPRES0, RT2P, CORIOLI,                            & ! [IN]
-                          num_diff, wdamp_coef, divdmp_coef, DDIV,          & ! [IN]
+                          num_diff, wdamp_coef, divdmp_rk,   DDIV,          & ! [IN]
                           FLAG_FCT_MOMENTUM, FLAG_FCT_T,                    & ! [IN]
                           FLAG_FCT_ALONG_STREAM,                            & ! [IN]
                           CDZ, FDZ, FDX, FDY,                               & ! [IN]
                           RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,               & ! [IN]
                           PHI, GSQRT, J13G, J23G, J33G, MAPF,               & ! [IN]
-                          REF_pres, REF_dens,                               & ! [IN]
+                          REF_dens, REF_rhot,                               & ! [IN]
                           BND_W, BND_E, BND_S, BND_N, TwoD,                 & ! [IN]
-                          dtrk, .false.                                     ) ! [IN]
+                          dtrk, dt, .false., hist_momflx                    ) ! [IN]
+
+    if ( hist_momflx ) call ATMOS_DYN_accumulate_momflx( momflx_hi_sum, momflx_hi, 2.0_RP, .false. )
 
     call PROF_rapend  ("DYN_RK4",3)
     call PROF_rapstart("DYN_RK4_BND",3)
@@ -581,15 +649,20 @@ contains
     call COMM_vars8( MOMX_RK2(:,:,:), I_COMM_MOMX_RK2 )
     call COMM_vars8( MOMY_RK2(:,:,:), I_COMM_MOMY_RK2 )
     call COMM_vars8( RHOT_RK2(:,:,:), I_COMM_RHOT_RK2 )
+    if ( nvel > 0 ) call ATMOS_DYN_FVM_velocity_stage_post( MOMX_RK2, MOMY_RK2, DENS_RK2, & ! [IN]
+                                                            FDX, FDY,                     & ! [IN]
+                                                            BND_W, BND_E, BND_S, BND_N,   & ! [IN]
+                                                            I_COMM_VEL_RK2                ) ! [IN]
     do iv = 1, VA
        call COMM_vars8( PROG_RK2(:,:,:,iv), I_COMM_PROG_RK2(iv) )
     enddo
 
-    call COMM_wait ( DENS_RK2(:,:,:), I_COMM_DENS_RK2, .false. )
-    call COMM_wait ( MOMZ_RK2(:,:,:), I_COMM_MOMZ_RK2, .false. )
-    call COMM_wait ( MOMX_RK2(:,:,:), I_COMM_MOMX_RK2, .false. )
-    call COMM_wait ( MOMY_RK2(:,:,:), I_COMM_MOMY_RK2, .false. )
-    call COMM_wait ( RHOT_RK2(:,:,:), I_COMM_RHOT_RK2, .false. )
+    call COMM_wait ( DENS_RK2(:,:,:), I_COMM_DENS_RK2, .false., async=.true. )
+    call COMM_wait ( MOMZ_RK2(:,:,:), I_COMM_MOMZ_RK2, .false., async=.true. )
+    call COMM_wait ( MOMX_RK2(:,:,:), I_COMM_MOMX_RK2, .false., async=.true. )
+    call COMM_wait ( MOMY_RK2(:,:,:), I_COMM_MOMY_RK2, .false., async=.true. )
+    call COMM_wait ( RHOT_RK2(:,:,:), I_COMM_RHOT_RK2, .false., async=(nvel>0) )
+    if ( nvel > 0 ) call ATMOS_DYN_FVM_velocity_stage_wait( I_COMM_VEL_RK2 ) ! [IN]
     do iv = 1, VA
        call COMM_wait ( PROG_RK2(:,:,:,iv), I_COMM_PROG_RK2(iv), .false. )
     enddo
@@ -599,24 +672,28 @@ contains
     call PROF_rapstart("DYN_RK4",3)
 
     dtrk = dt
+    divdmp_rk = divdmp_coef
 
     call ATMOS_DYN_tstep( DENS_RK3, MOMZ_RK3, MOMX_RK3, MOMY_RK3, RHOT_RK3, & ! [OUT]
                           PROG_RK3,                                         & ! [OUT]
                           mflx_hi_RK(:,:,:,:,3), tflx_hi_RK(:,:,:,:,3),     & ! [INOUT,OUT]
+                          momflx_hi,                                        & ! [OUT]
                           DENS0,    MOMZ0,    MOMX0,    MOMY0,    RHOT0,    & ! [IN]
                           DENS_RK2, MOMZ_RK2, MOMX_RK2, MOMY_RK2, RHOT_RK2, & ! [IN]
                           DENS_t,   MOMZ_t,   MOMX_t,   MOMY_t,   RHOT_t,   & ! [IN]
                           PROG0, PROG_RK2,                                  & ! [IN]
                           DPRES0, RT2P, CORIOLI,                            & ! [IN]
-                          num_diff, wdamp_coef, divdmp_coef, DDIV,          & ! [IN]
+                          num_diff, wdamp_coef, divdmp_rk,   DDIV,          & ! [IN]
                           FLAG_FCT_MOMENTUM, FLAG_FCT_T,                    & ! [IN]
                           FLAG_FCT_ALONG_STREAM,                            & ! [IN]
                           CDZ, FDZ, FDX, FDY,                               & ! [IN]
                           RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,               & ! [IN]
                           PHI, GSQRT, J13G, J23G, J33G, MAPF,               & ! [IN]
-                          REF_pres, REF_dens,                               & ! [IN]
+                          REF_dens, REF_rhot,                               & ! [IN]
                           BND_W, BND_E, BND_S, BND_N, TwoD,                 & ! [IN]
-                          dtrk, .false.                                     ) ! [IN]
+                          dtrk, dt, .false., hist_momflx                    ) ! [IN]
+
+    if ( hist_momflx ) call ATMOS_DYN_accumulate_momflx( momflx_hi_sum, momflx_hi, 2.0_RP, .false. )
 
     call PROF_rapend  ("DYN_RK4",3)
     call PROF_rapstart("DYN_RK4_BND",3)
@@ -634,15 +711,20 @@ contains
     call COMM_vars8( MOMX_RK3(:,:,:), I_COMM_MOMX_RK3 )
     call COMM_vars8( MOMY_RK3(:,:,:), I_COMM_MOMY_RK3 )
     call COMM_vars8( RHOT_RK3(:,:,:), I_COMM_RHOT_RK3 )
+    if ( nvel > 0 ) call ATMOS_DYN_FVM_velocity_stage_post( MOMX_RK3, MOMY_RK3, DENS_RK3, & ! [IN]
+                                                            FDX, FDY,                     & ! [IN]
+                                                            BND_W, BND_E, BND_S, BND_N,   & ! [IN]
+                                                            I_COMM_VEL_RK3                ) ! [IN]
     do iv = 1, VA
        call COMM_vars8( PROG_RK3(:,:,:,iv), I_COMM_PROG_RK3(iv) )
     enddo
 
-    call COMM_wait ( DENS_RK3(:,:,:), I_COMM_DENS_RK3, .false. )
-    call COMM_wait ( MOMZ_RK3(:,:,:), I_COMM_MOMZ_RK3, .false. )
-    call COMM_wait ( MOMX_RK3(:,:,:), I_COMM_MOMX_RK3, .false. )
-    call COMM_wait ( MOMY_RK3(:,:,:), I_COMM_MOMY_RK3, .false. )
-    call COMM_wait ( RHOT_RK3(:,:,:), I_COMM_RHOT_RK3, .false. )
+    call COMM_wait ( DENS_RK3(:,:,:), I_COMM_DENS_RK3, .false., async=.true. )
+    call COMM_wait ( MOMZ_RK3(:,:,:), I_COMM_MOMZ_RK3, .false., async=.true. )
+    call COMM_wait ( MOMX_RK3(:,:,:), I_COMM_MOMX_RK3, .false., async=.true. )
+    call COMM_wait ( MOMY_RK3(:,:,:), I_COMM_MOMY_RK3, .false., async=.true. )
+    call COMM_wait ( RHOT_RK3(:,:,:), I_COMM_RHOT_RK3, .false., async=(nvel>0) )
+    if ( nvel > 0 ) call ATMOS_DYN_FVM_velocity_stage_wait( I_COMM_VEL_RK3 ) ! [IN]
     do iv = 1, VA
        call COMM_wait ( PROG_RK3(:,:,:,iv), I_COMM_PROG_RK3(iv), .false. )
     enddo
@@ -652,24 +734,26 @@ contains
     call PROF_rapstart("DYN_RK4",3)
 
     dtrk = dt
+    divdmp_rk = divdmp_coef
 
     call ATMOS_DYN_tstep( DENS,     MOMZ,     MOMX,     MOMY,     RHOT,     & ! [OUT]
                           PROG,                                             & ! [OUT]
                           mflx_hi,  tflx_hi,                                & ! [INOUT,OUT]
+                          momflx_hi,                                        & ! [OUT]
                           DENS0,    MOMZ0,    MOMX0,    MOMY0,    RHOT0,    & ! [IN]
                           DENS_RK3, MOMZ_RK3, MOMX_RK3, MOMY_RK3, RHOT_RK3, & ! [IN]
                           DENS_t,   MOMZ_t,   MOMX_t,   MOMY_t,   RHOT_t,   & ! [IN]
                           PROG0, PROG_RK3,                                  & ! [IN]
                           DPRES0, RT2P, CORIOLI,                            & ! [IN]
-                          num_diff, wdamp_coef, divdmp_coef, DDIV,          & ! [IN]
+                          num_diff, wdamp_coef, divdmp_rk,   DDIV,          & ! [IN]
                           FLAG_FCT_MOMENTUM, FLAG_FCT_T,                    & ! [IN]
                           FLAG_FCT_ALONG_STREAM,                            & ! [IN]
                           CDZ, FDZ, FDX, FDY,                               & ! [IN]
                           RCDZ, RCDX, RCDY, RFDZ, RFDX, RFDY,               & ! [IN]
                           PHI, GSQRT, J13G, J23G, J33G, MAPF,               & ! [IN]
-                          REF_pres, REF_dens,                               & ! [IN]
+                          REF_dens, REF_rhot,                               & ! [IN]
                           BND_W, BND_E, BND_S, BND_N, TwoD,                 & ! [IN]
-                          dtrk, .true.                                      ) ! [IN]
+                          dtrk, dt, .true., hist_momflx                     ) ! [IN]
 
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp shared(JS,JE,IS,IE,KS,KE,DENS,DENS_RK1,DENS_RK2,DENS_RK3,DENS0)
@@ -677,11 +761,11 @@ contains
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
-       DENS(k,i,j) = ( DENS_RK1(k,i,j) * 2.0_RP &
-                     + DENS_RK2(k,i,j) * 4.0_RP &
-                     + DENS_RK3(k,i,j) * 2.0_RP &
-                     + DENS    (k,i,j)          &
-                     - DENS0   (k,i,j) * 3.0_RP ) / 6.0_RP
+       DENS(k,i,j) = DENS0(k,i,j) &
+                     + ( ( DENS_RK1(k,i,j) - DENS0(k,i,j) ) * 2.0_RP &
+                       + ( DENS_RK2(k,i,j) - DENS0(k,i,j) ) * 4.0_RP &
+                       + ( DENS_RK3(k,i,j) - DENS0(k,i,j) ) * 2.0_RP &
+                       + ( DENS(k,i,j) - DENS0(k,i,j) ) ) * R6
     enddo
     enddo
     enddo
@@ -691,11 +775,11 @@ contains
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE-1
-       MOMZ(k,i,j) = ( MOMZ_RK1(k,i,j) * 2.0_RP &
-                     + MOMZ_RK2(k,i,j) * 4.0_RP &
-                     + MOMZ_RK3(k,i,j) * 2.0_RP &
-                     + MOMZ    (k,i,j)          &
-                     - MOMZ0   (k,i,j) * 3.0_RP ) / 6.0_RP
+       MOMZ(k,i,j) = MOMZ0(k,i,j) &
+                     + ( ( MOMZ_RK1(k,i,j) - MOMZ0(k,i,j) ) * 2.0_RP &
+                       + ( MOMZ_RK2(k,i,j) - MOMZ0(k,i,j) ) * 4.0_RP &
+                       + ( MOMZ_RK3(k,i,j) - MOMZ0(k,i,j) ) * 2.0_RP &
+                       + ( MOMZ(k,i,j) - MOMZ0(k,i,j) ) ) * R6
     enddo
     enddo
     enddo
@@ -703,27 +787,27 @@ contains
 
     !$acc kernels async
     do j = JS, JE
-    do i = IS, IE
+    do i = IS, iex
     do k = KS, KE
-       MOMX(k,i,j) = ( MOMX_RK1(k,i,j) * 2.0_RP &
-                     + MOMX_RK2(k,i,j) * 4.0_RP &
-                     + MOMX_RK3(k,i,j) * 2.0_RP &
-                     + MOMX    (k,i,j)          &
-                     - MOMX0   (k,i,j) * 3.0_RP ) / 6.0_RP
+       MOMX(k,i,j) = MOMX0(k,i,j) &
+                     + ( ( MOMX_RK1(k,i,j) - MOMX0(k,i,j) ) * 2.0_RP &
+                       + ( MOMX_RK2(k,i,j) - MOMX0(k,i,j) ) * 4.0_RP &
+                       + ( MOMX_RK3(k,i,j) - MOMX0(k,i,j) ) * 2.0_RP &
+                       + ( MOMX(k,i,j) - MOMX0(k,i,j) ) ) * R6
     enddo
     enddo
     enddo
     !$acc end kernels
 
     !$acc kernels async
-    do j = JS, JE
+    do j = JS, jey
     do i = IS, IE
     do k = KS, KE
-       MOMY(k,i,j) = ( MOMY_RK1(k,i,j) * 2.0_RP &
-                     + MOMY_RK2(k,i,j) * 4.0_RP &
-                     + MOMY_RK3(k,i,j) * 2.0_RP &
-                     + MOMY    (k,i,j)          &
-                     - MOMY0   (k,i,j) * 3.0_RP ) / 6.0_RP
+       MOMY(k,i,j) = MOMY0(k,i,j) &
+                     + ( ( MOMY_RK1(k,i,j) - MOMY0(k,i,j) ) * 2.0_RP &
+                       + ( MOMY_RK2(k,i,j) - MOMY0(k,i,j) ) * 4.0_RP &
+                       + ( MOMY_RK3(k,i,j) - MOMY0(k,i,j) ) * 2.0_RP &
+                       + ( MOMY(k,i,j) - MOMY0(k,i,j) ) ) * R6
     enddo
     enddo
     enddo
@@ -736,11 +820,11 @@ contains
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
-       RHOT(k,i,j) = ( RHOT_RK1(k,i,j) * 2.0_RP &
-                     + RHOT_RK2(k,i,j) * 4.0_RP &
-                     + RHOT_RK3(k,i,j) * 2.0_RP &
-                     + RHOT    (k,i,j)          &
-                     - RHOT0   (k,i,j) * 3.0_RP ) / 6.0_RP
+       RHOT(k,i,j) = RHOT0(k,i,j) &
+                     + ( ( RHOT_RK1(k,i,j) - RHOT0(k,i,j) ) * 2.0_RP &
+                       + ( RHOT_RK2(k,i,j) - RHOT0(k,i,j) ) * 4.0_RP &
+                       + ( RHOT_RK3(k,i,j) - RHOT0(k,i,j) ) * 2.0_RP &
+                       + ( RHOT(k,i,j) - RHOT0(k,i,j) ) ) * R6
     enddo
     enddo
     enddo
@@ -751,11 +835,11 @@ contains
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
-       PROG(k,i,j,iv) = ( PROG_RK1(k,i,j,iv) * 2.0_RP &
-                        + PROG_RK2(k,i,j,iv) * 4.0_RP &
-                        + PROG_RK3(k,i,j,iv) * 2.0_RP &
-                        + PROG    (k,i,j,iv)          &
-                        - PROG0   (k,i,j,iv) * 3.0_RP ) / 6.0_RP
+       PROG(k,i,j,iv) = PROG0(k,i,j,iv) &
+                        + ( ( PROG_RK1(k,i,j,iv) - PROG0(k,i,j,iv) ) * 2.0_RP &
+                          + ( PROG_RK2(k,i,j,iv) - PROG0(k,i,j,iv) ) * 4.0_RP &
+                          + ( PROG_RK3(k,i,j,iv) - PROG0(k,i,j,iv) ) * 2.0_RP &
+                          + ( PROG(k,i,j,iv) - PROG0(k,i,j,iv) ) ) * R6
     enddo
     enddo
     enddo
@@ -769,42 +853,121 @@ contains
                                   PROG0,                             & ! [IN]
                                   BND_W, BND_E, BND_S, BND_N, TwoD   ) ! [IN]
 
+    ! the mass flux in x is not calculated in the 2-D experiment: mflx_hi(:,:,:,XDIR) is left as it is
     !$acc kernels async
-    do n = 1, 3
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
-       mflx_hi(k,i,j,n) = ( mflx_hi_RK(k,i,j,n,1) &
-                          + mflx_hi_RK(k,i,j,n,2) * 2.0_RP &
-                          + mflx_hi_RK(k,i,j,n,3) * 2.0_RP &
-                          + mflx_hi   (k,i,j,n  ) ) / 6.0_RP
+       mflx_hi(k,i,j,ZDIR) = ( mflx_hi_RK(k,i,j,ZDIR,1) &
+                             + mflx_hi_RK(k,i,j,ZDIR,2) * 2.0_RP &
+                             + mflx_hi_RK(k,i,j,ZDIR,3) * 2.0_RP &
+                             + mflx_hi   (k,i,j,ZDIR  ) ) * R6
     enddo
+    enddo
+    enddo
+    if ( .not. TwoD ) then
+       do j = JS, JE
+       do i = IS, IE
+       do k = KS, KE
+          mflx_hi(k,i,j,XDIR) = ( mflx_hi_RK(k,i,j,XDIR,1) &
+                                + mflx_hi_RK(k,i,j,XDIR,2) * 2.0_RP &
+                                + mflx_hi_RK(k,i,j,XDIR,3) * 2.0_RP &
+                                + mflx_hi   (k,i,j,XDIR  ) ) * R6
+       enddo
+       enddo
+       enddo
+    end if
+    do j = JS, JE
+    do i = IS, IE
+    do k = KS, KE
+       mflx_hi(k,i,j,YDIR) = ( mflx_hi_RK(k,i,j,YDIR,1) &
+                             + mflx_hi_RK(k,i,j,YDIR,2) * 2.0_RP &
+                             + mflx_hi_RK(k,i,j,YDIR,3) * 2.0_RP &
+                             + mflx_hi   (k,i,j,YDIR  ) ) * R6
     enddo
     enddo
     enddo
     !$acc end kernels
 
+    ! The held faces of the neighbour process in the halo toward it (X(IE, JE+1) and Y(IE+1, JE), given by
+    ! set_lateral_mass_flux) are averaged as the neighbour averages its own held faces X(IE, JS) and Y(IS, JE)
+    ! above, so that they stay the same bitwise in the two processes at the next short step (the average of
+    ! the four equal values is not exact). X(IS-1, JE+1) and Y(IE+1, JS-1) are not averaged, as X(IS-1) and
+    ! Y(JS-1) in the neighbour.
+    if ( jeb_x > JE .and. BND_E ) then
+       !$acc kernels async
+       do k = KS, KE
+          mflx_hi(k,IE,JE+1,XDIR) = ( mflx_hi_RK(k,IE,JE+1,XDIR,1) &
+                                    + mflx_hi_RK(k,IE,JE+1,XDIR,2) * 2.0_RP &
+                                    + mflx_hi_RK(k,IE,JE+1,XDIR,3) * 2.0_RP &
+                                    + mflx_hi   (k,IE,JE+1,XDIR  ) ) * R6
+       enddo
+       !$acc end kernels
+    end if
+    if ( ieb_y > IE .and. BND_N ) then
+       !$acc kernels async
+       do k = KS, KE
+          mflx_hi(k,IE+1,JE,YDIR) = ( mflx_hi_RK(k,IE+1,JE,YDIR,1) &
+                                    + mflx_hi_RK(k,IE+1,JE,YDIR,2) * 2.0_RP &
+                                    + mflx_hi_RK(k,IE+1,JE,YDIR,3) * 2.0_RP &
+                                    + mflx_hi   (k,IE+1,JE,YDIR  ) ) * R6
+       enddo
+       !$acc end kernels
+    end if
+
+    ! the flux in x (y) at the western (southern) boundary face IS-1 (JS-1) is output in a non-periodic domain
     !$acc kernels async
-    do n = 1, 3
     do j = JS, JE
     do i = IS, IE
     do k = KS, KE
-       tflx_hi(k,i,j,n) = ( tflx_hi_RK(k,i,j,n,1) &
-                          + tflx_hi_RK(k,i,j,n,2) * 2.0_RP &
-                          + tflx_hi_RK(k,i,j,n,3) * 2.0_RP &
-                          + tflx_hi   (k,i,j,n  ) ) / 6.0_RP
+       tflx_hi(k,i,j,ZDIR) = ( tflx_hi_RK(k,i,j,ZDIR,1) &
+                             + tflx_hi_RK(k,i,j,ZDIR,2) * 2.0_RP &
+                             + tflx_hi_RK(k,i,j,ZDIR,3) * 2.0_RP &
+                             + tflx_hi   (k,i,j,ZDIR  ) ) * R6
     enddo
+    enddo
+    enddo
+    if ( .not. TwoD ) then
+       do j = JS, JE
+       do i = IS-1, IE
+       do k = KS, KE
+          tflx_hi(k,i,j,XDIR) = ( tflx_hi_RK(k,i,j,XDIR,1) &
+                                + tflx_hi_RK(k,i,j,XDIR,2) * 2.0_RP &
+                                + tflx_hi_RK(k,i,j,XDIR,3) * 2.0_RP &
+                                + tflx_hi   (k,i,j,XDIR  ) ) * R6
+       enddo
+       enddo
+       enddo
+    end if
+    do j = JS-1, JE
+    do i = IS, IE
+    do k = KS, KE
+       tflx_hi(k,i,j,YDIR) = ( tflx_hi_RK(k,i,j,YDIR,1) &
+                             + tflx_hi_RK(k,i,j,YDIR,2) * 2.0_RP &
+                             + tflx_hi_RK(k,i,j,YDIR,3) * 2.0_RP &
+                             + tflx_hi   (k,i,j,YDIR  ) ) * R6
     enddo
     enddo
     enddo
     !$acc end kernels
+
+    if ( hist_momflx ) then
+       call ATMOS_DYN_accumulate_momflx( momflx_hi_sum, momflx_hi, 1.0_RP, .false. )
+       !$omp parallel workshare
+       !$acc kernels async
+       momflx_hi(:,:,:,:,:) = momflx_hi_sum(:,:,:,:,:) * R6
+       !$acc end kernels
+       !$omp end parallel workshare
+    end if
 
     !$acc wait
+    !$acc end data
     !$acc end data
 
     call PROF_rapend  ("DYN_RK4",3)
 
     return
   end subroutine ATMOS_DYN_tinteg_short_rk4
+
 
 end module scale_atmos_dyn_tinteg_short_rk4

@@ -49,6 +49,7 @@ module scale_atmos_grid_cartesC_metric
   !++ Private procedure
   !
   private :: ATMOS_GRID_CARTESC_METRIC_mapfactor
+  private :: ATMOS_GRID_CARTESC_METRIC_mapf_periodic
   private :: ATMOS_GRID_CARTESC_METRIC_terrainfollowing
   private :: ATMOS_GRID_CARTESC_METRIC_thin_wall
   private :: ATMOS_GRID_CARTESC_METRIC_step_mountain
@@ -193,7 +194,9 @@ contains
   !> Calculate map factor
   subroutine ATMOS_GRID_CARTESC_METRIC_mapfactor
     use scale_prc_cartesC, only: &
-       PRC_TwoD
+       PRC_TwoD,       &
+       PRC_PERIODIC_X, &
+       PRC_PERIODIC_Y
     use scale_mapprojection, only: &
        MAPPROJECTION_mapfactor
     use scale_atmos_grid_cartesC, only: &
@@ -244,6 +247,13 @@ contains
 
     end if
 
+    ! the map factors above are calculated from the latitude in the halo, which is not wrapped
+    ! at the periodic boundaries; replace the halo in the periodic directions with the values
+    ! of the other side of the domain, so that the fluxes across the boundary use the same factors
+    if ( PRC_PERIODIC_X .or. PRC_PERIODIC_Y ) then
+       call ATMOS_GRID_CARTESC_METRIC_mapf_periodic
+    end if
+
     !$acc update device(ATMOS_GRID_CARTESC_METRIC_MAPF)
 
     call TOPOGRAPHY_calc_tan_slope( IA, IS, IE, JA, JS, JE, &
@@ -252,6 +262,102 @@ contains
 
     return
   end subroutine ATMOS_GRID_CARTESC_METRIC_mapfactor
+
+  !-----------------------------------------------------------------------------
+  !> Replace the halo of the map factors in the periodic directions with the values of the other side
+  !! The halo in the non-periodic directions keeps the calculated values.
+  subroutine ATMOS_GRID_CARTESC_METRIC_mapf_periodic
+    use scale_prc_cartesC, only: &
+       PRC_TwoD,       &
+       PRC_PERIODIC_X, &
+       PRC_PERIODIC_Y
+    use scale_comm_cartesC, only: &
+       COMM_vars8, &
+       COMM_wait
+    implicit none
+
+    real(RP), allocatable :: work(:,:,:,:)
+    integer :: pos(4)
+    integer :: npos
+    integer :: i, j, n, m
+    !---------------------------------------------------------------------------
+
+    if ( PRC_TwoD ) then
+       ! I_UY and I_UV are the same as I_XY and I_XV
+       npos = 2
+       pos(1:2) = (/ I_XY, I_XV /)
+    else
+       npos = 4
+       pos(1:4) = (/ I_XY, I_XV, I_UY, I_UV /)
+    end if
+
+    allocate( work(IA,JA,2,npos) )
+
+    do m = 1, npos
+    do n = 1, 2
+       !$omp parallel do
+       do j = 1, JA
+       do i = 1, IA
+          work(i,j,n,m) = ATMOS_GRID_CARTESC_METRIC_MAPF(i,j,n,pos(m))
+       end do
+       end do
+    end do
+    end do
+
+    ! exchange on the device when the device is used, in the same way as the other fields;
+    ! the receive buffers of the one-sided communication are in the device memory
+    !$acc enter data copyin(work)
+
+    do m = 1, npos
+    do n = 1, 2
+       call COMM_vars8( work(:,:,n,m), n+(m-1)*2 )
+    end do
+    end do
+
+    do m = 1, npos
+    do n = 1, 2
+       call COMM_wait ( work(:,:,n,m), n+(m-1)*2, .false. )
+    end do
+    end do
+
+    !$acc update host(work)
+
+    do m = 1, npos
+    do n = 1, 2
+       if ( PRC_PERIODIC_X ) then
+          !$omp parallel do
+          do j = 1, JA
+             do i = 1, IS-1
+                ATMOS_GRID_CARTESC_METRIC_MAPF(i,j,n,pos(m)) = work(i,j,n,m)
+             end do
+             do i = IE+1, IA
+                ATMOS_GRID_CARTESC_METRIC_MAPF(i,j,n,pos(m)) = work(i,j,n,m)
+             end do
+          end do
+       end if
+
+       if ( PRC_PERIODIC_Y ) then
+          !$omp parallel do
+          do j = 1, JS-1
+          do i = 1, IA
+             ATMOS_GRID_CARTESC_METRIC_MAPF(i,j,n,pos(m)) = work(i,j,n,m)
+          end do
+          end do
+          !$omp parallel do
+          do j = JE+1, JA
+          do i = 1, IA
+             ATMOS_GRID_CARTESC_METRIC_MAPF(i,j,n,pos(m)) = work(i,j,n,m)
+          end do
+          end do
+       end if
+    end do
+    end do
+
+    !$acc exit data delete(work)
+    deallocate( work )
+
+    return
+  end subroutine ATMOS_GRID_CARTESC_METRIC_mapf_periodic
 
   !-----------------------------------------------------------------------------
   !> Calculate rotation coeffient
@@ -445,6 +551,9 @@ contains
     call COMM_wait ( ATMOS_GRID_CARTESC_METRIC_J23G(:,:,:,I_UYZ), 20, .false. )
     call COMM_wait ( ATMOS_GRID_CARTESC_METRIC_J23G(:,:,:,I_UVZ), 21, .false. )
     endif
+
+    ! the exchange above is done on the device when the device is used; the host copies are used by the schemes running on the host
+    !$acc update host(ATMOS_GRID_CARTESC_METRIC_J13G, ATMOS_GRID_CARTESC_METRIC_J23G)
 
     return
   end subroutine ATMOS_GRID_CARTESC_METRIC_terrainfollowing

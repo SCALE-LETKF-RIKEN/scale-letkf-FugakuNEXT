@@ -7,27 +7,56 @@ if /((?:ud|cd)(\d+)(?:[^\d]\w*)?)\.F90/ =~ fname
   order = $2.to_i
   modname = "scale_atmos_dyn_fvm_flux_#{@scheme}"
   nh = (order+1)/2 - 1
+  # The upper bounds of the inner k loops are clipped with max( KE-..., KS+...-1 ):
+  # when KMAX is smaller than the stencil the trip count would be negative, and
+  # nvfortran then launches the collapsed GPU loop with a huge grid (about 5 s per
+  # call, results unaffected). With the clip the loop simply runs zero times.
   # With OpenACC, the fluxes at the boundary levels are selected with merge() in
   # the kernel for the inner levels, instead of being computed in a separate kernel.
   # The stencils of all the candidates are evaluated at every level, so this is
   # done only for nh == 1, for which the stencils stay inside the halo (KHALO = 2).
   fuse = ( nh == 1 )
   if order >= 2
-    def num_diff(k="k",i="i",j="j")
+    # the mass-flux form (fluxMF*): num_diff is the flux integrated over the face, added as is
+    def num_diff_mf(k="k",i="i",j="j")
                   "&
-                   + GSQRT(#{k},#{i},#{j}) * num_diff(#{k},#{i},#{j})"
+                   + num_diff(#{k},#{i},#{j})"
     end
   else
-    def num_diff(*arg)
+    def num_diff_mf(*arg)
       nil
     end
   end
 else
   raise "set fname="
 end
+# Short columns (issue #3871). kmin_z is the smallest KMAX for which the stencils of the fluxes
+# through the faces at the half levels (fluxMFZ_XYZ, valueW_Z, fluxMFZ_UYZ/XVZ), with the orders
+# reduced near KS and KE, stay inside KS to KE: 2nh+1 for the upwind schemes, 2nh for the central
+# ones. kmin_w = kmin_z + 1 is that of the fluxes of rho*w at the full levels (fluxMFZ_XYW), whose
+# stencils must stay inside KS to KE-1. For a smaller KMAX the routines call those of the next lower
+# scheme of the same family (down to CD2; ud3Koren1993 -> cd2), which then give at every face the
+# highest order of the family whose stencil fits in the column, as the boundary blocks do for a
+# larger KMAX.
+lower = { "ud3" => "cd2", "ud3Koren1993" => "cd2", "ud5" => "ud3", "ud7" => "ud5",
+          "cd4" => "cd2", "cd6" => "cd4", "cd8" => "cd6" }[@scheme]
+kmin_z = order.odd? ? 2*nh+1 : [2*nh,1].max
+kmin_w = kmin_z + 1
+# the routines that call those of the lower scheme for a short column
+short_z  = ( lower && kmin_z > 1 ) # valueW_Z, fluxMFZ_XYZ
+short_uv = ( lower && kmin_z > 3 ) # fluxMFZ_UYZ, fluxMFZ_XVZ (after the branch for KMAX < 3)
+short_w  = ( lower && kmin_w > 3 ) # fluxMFZ_XYW (after the branch for KMAX < 3)
+# num_diff of the flux of a scalar at XYZ, integrated over the face.
+# Nothing in the loop bodies generated with @nd = false (the fluxes without the numerical diffusion).
+@nd = true
+def nd_term(*arg)
+  return nil unless @nd
+  term = num_diff_mf(*arg)
+  term && " #{term}"
+end
 class String
   def +(other)
-    if Integer === other
+    if (RUBY_VERSION < '2.4.0' ? Fixnum : Integer) === other
       if /\A(\w+)?([+-]?\d+)?\Z/ =~ self
         off = $2.to_i + other
         if off == 0
@@ -50,15 +79,28 @@ class String
     end
   end
 end
-class Integer
-  alias :_inspect :inspect
-  def inspect
-    0==self ? "" : self>0 ? "+"+_inspect : _inspect
+if RUBY_VERSION < '2.4.0'
+  class Fixnum
+    alias :_inspect :inspect
+    def inspect
+      0==self ? "" : self>0 ? "+"+_inspect : _inspect
+    end
+    alias :_to_s :to_s
+    def to_s
+      0==self ? "" : self>0 ? "+"+_to_s : _to_s
+    end
   end
-  alias :_to_s :to_s
-  def to_s
-    0==self ? "" : self>0 ? "+"+_to_s : _to_s
-  end
+else
+  class Integer
+    alias :_inspect :inspect
+    def inspect
+      0==self ? "" : self>0 ? "+"+_inspect : _inspect
+    end
+    alias :_to_s :to_s
+    def to_s
+      0==self ? "" : self>0 ? "+"+_to_s : _to_s
+    end
+  end  
 end
 # orders of the flux at the kk-th level from the bottom (KS+kk) and from the top (KE-1-kk)
 def order_lo(order, nh, kk=0)
@@ -68,7 +110,7 @@ def order_up(order, nh, kk=0)
   [[order-(nh-kk-1)*2,[order,2].min].max,[order-(nh-kk)*2,[order,2].min].max]
 end
 # face value at the full level KS (top=false) or KE (top=true) in the vertical fluxes of rho*w
-# (flux{Z,J13,J23}_XYW): extrapolated linearly from the two nearest half levels, or the value at
+# (fluxMFZ_XYW): extrapolated linearly from the two nearest half levels, or the value at
 # the nearest half level for UD1
 def face_bnd(order, top)
   if top
@@ -178,12 +220,8 @@ def flux(vel, order, dir, k="k", i="i", j="j", dim=3)
       else
         fu = flux3(idx1,idx0,idxn1)
       end
-    when 4
-       fu = flux4(idx2,idx1,idx0,idxn1)
     when 5
        fu = flux5(idx2,idx1,idx0,idxn1,idxn2)
-    when 6
-       fu = flux6(idx3,idx2,idx1,idx0,idxn1,idxn2)
     when 7
        fu = flux7(idx3,idx2,idx1,idx0,idxn1,idxn2,idxn3)
     else
@@ -205,12 +243,8 @@ def flux(vel, order, dir, k="k", i="i", j="j", dim=3)
       else
         fd = flux3(idx0,idx1,idx2)
       end
-    when 4
-       fd = flux4(idx2,idx1,idx0,idxn1)
     when 5
        fd = flux5(idxn1,idx0,idx1,idx2,idx3)
-    when 6
-       fd = flux6(idx3,idx1,idx0,idxn1,idxn2,idxn3)
     when 7
        fd = flux7(idxn2,idxn1,idx0,idx1,idx2,idx3,idx4)
     else
@@ -260,7 +294,7 @@ def flux(vel, order, dir, k="k", i="i", j="j", dim=3)
   end
 end
 
-def interp(val, src, dst, k="k", i="i", j="j", scalars=nil)
+def interp(val, src, dst, k="k", i="i", j="j")
   ret = nil
   case
   when src == dst
@@ -268,13 +302,7 @@ def interp(val, src, dst, k="k", i="i", j="j", scalars=nil)
   when src[2] == dst[2] # z==z
     ret = interpH(val, src[0..1], dst[0..1], k, i, j)
   when src[2..2] == "Z" # Z->W
-    raise "scalars Hash is required for Z->W interpolation" if scalars.nil?
-    v0 = interpH(val, src[0..1], dst[0..1], k  , i, j)
-    v1 = interpH(val, src[0..1], dst[0..1], k+1, i, j)
-    sname1, sname2 = register_f2h(scalars, dst, k)
-    # No line break is needed between sname and v. Keep a line break between v1 and v0.
-    ret = "#{sname1} * #{v1} &
-             + #{sname2} * #{v0}"
+    raise "interp: the interpolation from Z to W is not used"
   else # W=>Z
     v0 = interpH(val, src[0..1], dst[0..1], k-1, i, j)
     v1 = interpH(val, src[0..1], dst[0..1], k  , i, j)
@@ -282,85 +310,6 @@ def interp(val, src, dst, k="k", i="i", j="j", scalars=nil)
                         + #{v1} )"
   end
   return ret ? "( #{ret} )" : raise("BUG")
-end
-
-def f2h_snames(dst, k)
-  tag = "#{dst[0..1]}Z_#{k}".gsub("+", "p").gsub("-", "m").gsub(/[^a-zA-Z0-9_]/, "_")
-  pre = @f2h_prefix || "f2h"
-  ["#{pre}1_#{tag}", "#{pre}2_#{tag}"]
-end
-
-def register_f2h(scalars, dst, k)
-  h1, h2 = f2h_snames(dst, k)
-  unless scalars.key?(h1)
-    scalars[h1] = { h1: h1, h2: h2, expr: "F2H(#{k},I_#{dst[0..1]}Z)" }
-  end
-  [h1, h2]
-end
-
-def f2h_decls(scalars)
-  return "" if scalars.nil? || scalars.empty?
-  scalars.each_value.map { |info|
-    "    real(RP) :: #{info[:h1]}, #{info[:h2]}"
-  }.join("\n")
-end
-
-def f2h_privates(scalars, chunk=4)
-  return "" if scalars.nil? || scalars.empty?
-  names = []
-  scalars.each_value do |info|
-    names << info[:h1] << info[:h2]
-  end
-  names.each_slice(chunk).map { |ns|
-    "    !$omp private(#{ns.join(",")}) &"
-  }.join("\n")
-end
-
-# Switch the F2H scalars to the un-normalized weights
-#   h1 = CDZ(k)*GSQRT(k), h2 = CDZ(k+1)*GSQRT(k+1),
-# so that the division by (h1+h2) can be cancelled in vel_div.
-# Note: GSQRT here is the array passed in by the caller (the one at the flux point,
-# I_UYW when called from hevi), so h1/(h1+h2) is NOT the dycore's F2H_UYZ, which is
-# built from the GSQRT at I_UYZ. The F2H expressions of the scalars are only markers
-# here; the generated code has no F2H macro and always uses the CDZ*GSQRT weights.
-def f2h_raw!(scalars)
-  scalars.each_value do |info|
-    # every scalar is expected to hold an F2H expression; do not skip silently if it does not match
-    unless info[:expr] =~ /\AF2H\((.*),I_\w+\)\z/
-      raise "f2h_raw!: the expression of the F2H scalar #{info[:h1]} does not match F2H(k,I_*): #{info[:expr]}"
-    end
-    k = $1
-    info[:expr]  = "CDZ(#{k})*GSQRT(#{k},i,j)"
-    info[:expr2] = "CDZ(#{k}+1)*GSQRT(#{k}+1,i,j)"
-  end
-end
-
-# vel = mom / dens with only one division. dens is interpolated to W with the weights
-# h1 (full level k+1) and h2 (full level k) of the scalars. If mom is interpolated
-# with the same weights, they are divided out. Otherwise mom is multiplied by (h1+h2).
-def vel_div(mom, dens, scalars)
-  h = scalars.each_value.find { |info| dens.match?(/\b#{Regexp.escape(info[:h1])}\b/) }
-  raise "no F2H scalar in #{dens}" if h.nil?
-  num = mom.match?(/\b#{Regexp.escape(h[:h1])}\b/) ? mom : "#{mom} * ( #{h[:h1]}+#{h[:h2]} )"
-  "#{num} &\n           / #{dens}"
-end
-
-# Assign only F2H scalars that appear in the given expression strings.
-def f2h_assigns(scalars, *exprs)
-  return "" if scalars.nil? || scalars.empty? || exprs.empty?
-  indent = "       "
-  text = exprs.join(" ")
-  lines = []
-  scalars.each_value do |info|
-    h1 = info[:h1]
-    # Word-boundary match: avoid f2h1_UYZ_KS matching inside f2h1_UYZ_KSp1
-    next unless text.match?(/\b#{Regexp.escape(h1)}\b/)
-    h2 = info[:h2]
-    lines << "#{indent}#{h1} = #{info[:expr]}"
-    lines << "#{indent}#{h2} = #{info[:expr2] || "1.0_RP - #{h1}"}"
-  end
-  return "" if lines.empty?
-  lines.join("\n")
 end
 
 def interpH(val, src, dst, k="k", i="i", j="j")
@@ -398,12 +347,12 @@ end
 # The boundary candidates are evaluated at every level in the fused kernel. A division
 # in them is an IEEE division for all the threads, which increases the instructions
 # and registers so much that the fused kernel is slower than the two kernels
-# (UD3 fluxZ_XYZ: 418 -> 598 ms per 2400 calls on GB200).
+# (UD3 fluxZ_XYZ, now fluxMFZ_XYZ: 418 -> 598 ms per 2400 calls on GB200).
 # In the fused kernel, the division by 6 is therefore replaced by the multiplication
 # by F6 = 1/6, which changes the boundary fluxes in the last bit, and the fusion is
 # done only if no division remains in the boundary candidates.
 # For ud3Koren1993, the fusion is not done either. With phi() with the division,
-# even evaluated once per candidate (flux3k_upwind), the fused fluxZ_XYZ was slower
+# even evaluated once per candidate (flux3k_upwind), the fused fluxZ_XYZ (now fluxMFZ_XYZ) was slower
 # (841 -> 1143 ms per 2700 calls). With phi_dv() without the division, it is still
 # slower (498 -> 567 ms per 2700 calls).
 def flux_bnd(*args)
@@ -411,6 +360,15 @@ def flux_bnd(*args)
 end
 fuse_lu = fuse && ( flux_bnd("v", order_lo(order, nh), 0) + flux_bnd("v", order_up(order, nh), 0) ) !~ %r{/|phi_dv\(|flux3k_upwind\(}
 use_f6  = fuse_lu && ( flux_bnd("v", order_lo(order, nh), 0) + flux_bnd("v", order_up(order, nh), 0) ).include?("F6")
+# DEBUG checks of the points of mflx read in the expressions
+mf_checks = lambda do |exprs, ind|
+  exprs.join(" ").scan(/mflx\([^()]*\)/).uniq.map { |r| "#{ind}call CHECK( __LINE__, #{r} )" }.join("\n")
+end
+# DEBUG checks of the points of mflx and val read in the expressions of a level, with #ifdef DEBUG
+mf_level_checks = lambda do |exprs, ind|
+  refs = exprs.join(" ").scan(/(?:mflx|val)\([^()]*\)/).uniq
+  "#ifdef DEBUG\n" + refs.map { |r| "#{ind}call CHECK( __LINE__, #{r} )\n" }.join + "#endif"
+end
 %>
 !-------------------------------------------------------------------------------
 !> module <%= modname %>
@@ -421,11 +379,6 @@ use_f6  = fuse_lu && ( flux_bnd("v", order_lo(order, nh), 0) + flux_bnd("v", ord
 !! OpenACC compute regions use the default async queue. With device-resident
 !! arrays, callers must wait before host access/transfers or work on another
 !! queue; calls between kernels on the same queue preserve their order.
-!!
-!! The fluxZJ routines use the boundary treatment and map factors of upstream
-!! e016ebc73 (#3754). The separate routines retain this branch's earlier formulae
-!! for the tracer and low-order FCT paths. References below to equivalent separate
-!! routines describe the upstream version.
 !!
 !! @author Team SCALE
 !!
@@ -454,6 +407,14 @@ module <%= modname %>
      UNDEF  => CONST_UNDEF, &
      IUNDEF => CONST_UNDEF2
 #endif
+<%- if short_z -%>
+  ! for the short columns (issue #3871)
+  use scale_atmos_dyn_fvm_flux_<%=lower%>, only: &
+<%-   lnames = [ "ATMOS_DYN_FVM_flux_valueW_Z", "ATMOS_DYN_FVM_fluxMFZ_XYZ" ]
+      lnames += [ "ATMOS_DYN_FVM_fluxMFZ_UYZ", "ATMOS_DYN_FVM_fluxMFZ_XVZ" ] if short_uv
+      lnames += [ "ATMOS_DYN_FVM_fluxMFZ_XYW" ] if short_w -%>
+     <%= lnames.map { |n| "#{n}_#{lower}" }.join(", &\n     ") %>
+<%- end -%>
   !-----------------------------------------------------------------------------
   implicit none
   private
@@ -463,31 +424,21 @@ module <%= modname %>
   !
   public :: ATMOS_DYN_FVM_flux_valueW_Z_<%=@scheme%>
 
-  public :: ATMOS_DYN_FVM_fluxZ_XYZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxX_XYZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxY_XYZ_<%=@scheme%>
+  ! the fluxes of a scalar at XYZ with the mass flux and num_diff integrated over the faces (issue #3869)
+  public :: ATMOS_DYN_FVM_fluxMFZ_XYZ_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFX_XYZ_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFY_XYZ_<%=@scheme%>
 
-  public :: ATMOS_DYN_FVM_fluxZ_XYW_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxJ13_XYW_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxJ23_XYW_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxX_XYW_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxY_XYW_<%=@scheme%>
-
-  public :: ATMOS_DYN_FVM_fluxZ_UYZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxJ13_UYZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxJ23_UYZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxX_UYZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxY_UYZ_<%=@scheme%>
-
-  public :: ATMOS_DYN_FVM_fluxZ_XVZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxJ13_XVZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxJ23_XVZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxX_XVZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxY_XVZ_<%=@scheme%>
-
-  public :: ATMOS_DYN_FVM_fluxZJ_XYW_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxZJ_UYZ_<%=@scheme%>
-  public :: ATMOS_DYN_FVM_fluxZJ_XVZ_<%=@scheme%>
+  ! momentum fluxes in the mass-flux form (issue #3869)
+  public :: ATMOS_DYN_FVM_fluxMFZ_XYW_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFX_XYW_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFY_XYW_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFZ_UYZ_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFX_UYZ_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFY_UYZ_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFZ_XVZ_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFX_XVZ_<%=@scheme%>
+  public :: ATMOS_DYN_FVM_fluxMFY_XVZ_<%=@scheme%>
 
   !-----------------------------------------------------------------------------
   !
@@ -497,12 +448,6 @@ module <%= modname %>
   !
   !++ Private procedure
   !
-#if 1
-! weight for full-level k+1; weight for k is 1 - F2H(k,q)
-#define F2H(k,q) (CDZ(k)*GSQRT(k,i,j)/(CDZ(k)*GSQRT(k,i,j)+CDZ(k+1)*GSQRT(k+1,i,j)))
-#else
-#define F2H(k,q) 0.5_RP
-#endif
   !-----------------------------------------------------------------------------
   !
   !++ Private parameters & variables
@@ -559,6 +504,10 @@ module <%= modname %>
 contains
   !-----------------------------------------------------------------------------
   !> value at XYW
+  !!
+  !! valW(k) is the value at the face between the full levels k and k+1, for k = KS to KE-1, with the
+  !! order reduced near KS and KE so that val is used at KS to KE only<% if short_z %>; when KMAX < <%=format("%d",kmin_z)%>, the
+  !! routine calls ATMOS_DYN_FVM_flux_valueW_Z_<%=lower%> (issue #3871)<% end %>.
 !OCL SERIAL
   subroutine ATMOS_DYN_FVM_flux_valueW_Z_<%=@scheme%>( &
        valW,             &
@@ -581,10 +530,20 @@ contains
 <%- end -%>
     !---------------------------------------------------------------------------
 
+<%- if short_z -%>
+    if ( KE - KS + 1 < <%=format("%d",kmin_z)%> ) then
+       ! short column (issue #3871): the stencils of this scheme do not fit in KS to KE
+       call ATMOS_DYN_FVM_flux_valueW_Z_<%=lower%>( valW, mflx, val, GSQRT, CDZ )
+       return
+    end if
+
+<%- end -%>
 <%- if fuse_lu -%>
 #ifdef _OPENACC
     ! The values at KS and KE-1 are selected with merge() in the loop for the inner levels.
+<%- if kmin_z <= 2 -%>
     ! KE-1 is tested first, so that it takes precedence over KS when KS == KE-1 (KMAX = 2).
+<%- end -%>
     ! val(KS-1) and val(KE+1) are read but not used.
     do k = KS, KE-1
        vlo = <%= flux_bnd("mflx(k)", order_lo(order, nh), 0, "k", nil, nil, 1) %>
@@ -593,6 +552,9 @@ contains
        valW(k) = merge( vup, merge( vlo, vin, k == KS ), k == KE-1 )
     enddo
 #else
+<%- end -%>
+<%- unless fuse_lu -%>
+    !$acc loop independent
 <%- end -%>
     do k = KS<%=nh%>, KE<%=-(nh+1)%>
 #ifdef DEBUG
@@ -608,20 +570,14 @@ contains
     k = IUNDEF
 #endif
 
-#ifdef DEBUG
-<% nh.times do |k| %>
-       call CHECK( __LINE__, mflx(KS<%=k%>) )
-       call CHECK( __LINE__, val(KS<%=k*2%>  ) )
-       call CHECK( __LINE__, val(KS<%=k*2+1%>) )
-       call CHECK( __LINE__, mflx(KE<%=-k-1%>) )
-       call CHECK( __LINE__, val(KE<%=-k*2%>  ) )
-       call CHECK( __LINE__, val(KE<%=-k*2-1%>) )
-<% end %>
-#endif
-<% nh.times do |k| %>
-       valW(KS<%=k%>) = <%= flux("mflx(KS#{k})", [[order-(nh-k)*2,[order,2].min].max,[order-(nh-k-1)*2,[order,2].min].max], 0, "KS"+k, nil, nil, 1) %>
-       valW(KE<%=-k-1%>) = <%= flux("mflx(KE#{-(k+1)})", [[order-(nh-k-1)*2,[order,2].min].max,[order-(nh-k)*2,[order,2].min].max], 0, "KE"-(k+1), nil, nil, 1) %>
-<% end %>
+<% nh.times do |k|
+     fl = flux("mflx(KS#{k})", order_lo(order, nh, k), 0, "KS"+k, nil, nil, 1)
+     fu = flux("mflx(KE#{-(k+1)})", order_up(order, nh, k), 0, "KE"-(k+1), nil, nil, 1) -%>
+<%= mf_level_checks.call([fl], "       ") %>
+       valW(KS<%=k%>) = <%= fl %>
+<%= mf_level_checks.call([fu], "       ") %>
+       valW(KE<%=-k-1%>) = <%= fu %>
+<% end -%>
 <%- if fuse_lu -%>
 #endif
 <%- end -%>
@@ -629,14 +585,29 @@ contains
     return
   end subroutine ATMOS_DYN_FVM_flux_ValueW_Z_<%=@scheme%>
 
+<%
+     # the fluxes of a scalar at XYZ: the mass flux is integrated over the face [kg/s] and num_diff is the flux of
+     # the numerical diffusion integrated over the face, added as is: ATMOS_DYN_FVM_fluxMF[ZXY]_XYZ (issue #3869)
+     mfn = "MF"
+     # the scalar fluxes are generated with and without the numerical diffusion, selected by FLAG_NUM_DIFF
+     # outside the loops: without it num_diff is not read
+     nds = ( order < 2 ) ? [true] : [true, false]
+     nd_doc = "add num_diff (.false.: num_diff is not read)"
+-%>
   !-----------------------------------------------------------------------------
   !> calculation z-flux at XYZ
-  subroutine ATMOS_DYN_FVM_fluxZ_XYZ_<%=@scheme%>( &
+  !!
+  !! flux(k,i,j) is the flux through the face between the full levels k and k+1, for k = KS to KE-1;
+  !! flux(KS-1,i,j) = flux(KE,i,j) = 0. The order is reduced near KS and KE so that mflx is used
+  !! at KS to KE-1 and val at KS to KE only<% if short_z %>; when KMAX < <%=format("%d",kmin_z)%>, the routine calls
+  !! ATMOS_DYN_FVM_fluxMFZ_XYZ_<%=lower%> (issue #3871)<% end %>.
+  subroutine ATMOS_DYN_FVM_flux<%=mfn%>Z_XYZ_<%=@scheme%>( &
        flux,              &
-       mflx, val, GSQRT,  &
+       mflx, val,         &
        num_diff,          &
        CDZ,               &
-       IIS, IIE, JJS, JJE )
+       IIS, IIE, JJS, JJE, &
+       FLAG_NUM_DIFF      )
     use scale_const, only: &
       EPS => CONST_EPS
     implicit none
@@ -644,10 +615,10 @@ contains
     real(RP), intent(inout) :: flux    (KA,IA,JA)
     real(RP), intent(in)  :: mflx    (KA,IA,JA)
     real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     integer,  intent(in)  :: IIS, IIE, JJS, JJE
+    logical,  intent(in)  :: FLAG_NUM_DIFF !< <%= nds.size > 1 ? nd_doc : "not used (no numerical diffusion in the first-order upwind fluxes)" %>
 
     real(RP) :: vel
 <%- if fuse_lu -%>
@@ -658,17 +629,39 @@ contains
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
-    !$omp parallel default(none) private(i,j,k, vel)                    &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,GSQRT,num_diff,EPS)
+<%- if short_z -%>
+    if ( KE - KS + 1 < <%=format("%d",kmin_z)%> ) then
+       ! short column (issue #3871): the stencils of this scheme do not fit in KS to KE
+       call ATMOS_DYN_FVM_fluxMFZ_XYZ_<%=lower%>( flux, mflx, val, num_diff, CDZ, &
+                                                IIS, IIE, JJS, JJE, FLAG_NUM_DIFF )
+       return
+    end if
 
-    !$acc data copy(flux) copyin(mflx, val, GSQRT, num_diff, CDZ)
+<%- end -%>
+    !$omp parallel default(none) private(i,j,k, vel)                    &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff,FLAG_NUM_DIFF,EPS)
+
+    !$acc data copy(flux) copyin(mflx, val, num_diff, CDZ)
+<%- if nds.size > 1 -%>
+    if ( FLAG_NUM_DIFF ) then
+<%- end -%>
+<%- nds.each do |nd| @nd = nd -%>
+<%- unless nd -%>
+    else ! without the numerical diffusion
+<%- end -%>
 
 <%- if fuse_lu -%>
 #ifdef _OPENACC
+<%- if kmin_z <= 2 -%>
     ! The fluxes at the boundary levels are selected with merge() in the kernel for
     ! the inner levels. KE-1 is tested first, so that it takes precedence over KS
     ! when KS == KE-1 (KMAX = 2). In a separate kernel over (i,j), the accesses to these
     ! k-contiguous arrays are strided.
+<%- else -%>
+    ! The fluxes at the boundary levels are selected with merge() in the kernel for
+    ! the inner levels. In a separate kernel over (i,j), the accesses to these
+    ! k-contiguous arrays are strided.
+<%- end -%>
     ! The values in the halo, val(KS-2:KS-1) and val(KE+1:KE+2), are read but not used.
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE
@@ -679,7 +672,7 @@ contains
        fup = <%= flux_bnd("vel", order_up(order, nh), 0) %>
        fin = <%= flux("vel", order, 0) %>
        flux(k,i,j) = merge( vel &
-                   * ( merge( fup, merge( flo, fin, k == KS ), k == KE-1 ) ) <%= num_diff() %>, &
+                   * ( merge( fup, merge( flo, fin, k == KS ), k == KE-1 ) )<%= nd_term() %>, &
                             0.0_RP, KS <= k .and. k <= KE-1 )
     enddo
     enddo
@@ -690,7 +683,7 @@ contains
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE
     do i = IIS, IIE
-    do k = KS<%=nh%>, KE<%=-(nh+1)%>
+    do k = KS<%=nh%>, max( KE<%=-(nh+1)%>, KS<%=nh-1%> )
 #ifdef DEBUG
        call CHECK( __LINE__, mflx(k,i,j) )
 <% (nh+1).times do |k| %>
@@ -700,7 +693,7 @@ contains
 #endif
        vel = mflx(k,i,j)
        flux(k,i,j) = vel &
-                   * ( <%= flux("vel", order,0) %> ) <%= num_diff() %>
+                   * ( <%= flux("vel", order,0) %> )<%= nd_term() %>
     enddo
     enddo
     enddo
@@ -711,27 +704,22 @@ contains
 
     !$omp do OMP_SCHEDULE_ collapse(2)
     !$acc kernels async
+    !$acc loop independent collapse(2)
     do j = JJS, JJE
     do i = IIS, IIE
-#ifdef DEBUG
-<% nh.times do |k| %>
-       call CHECK( __LINE__, mflx(KS<%=k%>,i,j) )
-       call CHECK( __LINE__, val(KS<%=k*2%>  ,i,j) )
-       call CHECK( __LINE__, val(KS<%=k*2+1%>,i,j) )
-       call CHECK( __LINE__, mflx(KE<%=-k-1%>,i,j) )
-       call CHECK( __LINE__, val(KE<%=-k*2%>  ,i,j) )
-       call CHECK( __LINE__, val(KE<%=-k*2-1%>,i,j) )
-<% end %>
-#endif
        flux(KS-1,i,j) = 0.0_RP
-<% nh.times do |k| %>
-       vel = mflx(KS<%=k%>,i,j)
+<% nh.times do |k|
+     ml = "mflx(KS#{k},i,j)";      fl = flux("vel", order_lo(order, nh, k), 0, "KS"+k)
+     mu = "mflx(KE#{-(k+1)},i,j)"; fu = flux("vel", order_up(order, nh, k), 0, "KE"-(k+1)) -%>
+<%= mf_level_checks.call([ml, fl], "       ") %>
+       vel = <%= ml %>
        flux(KS<%=k%>,i,j) = vel &
-                   * ( <%= flux("vel", [[order-(nh-k)*2,[order,2].min].max,[order-(nh-k-1)*2,[order,2].min].max], 0, "KS"+k) %> ) <%= num_diff("KS"+k) %>
-       vel = mflx(KE<%=-(k+1)%>,i,j)
+                   * ( <%= fl %> )<%= nd_term("KS"+k) %>
+<%= mf_level_checks.call([mu, fu], "       ") %>
+       vel = <%= mu %>
        flux(KE<%=-k-1%>,i,j) = vel &
-                   * ( <%= flux("vel", [[order-(nh-k-1)*2,[order,2].min].max,[order-(nh-k)*2,[order,2].min].max], 0, "KE"-(k+1)) %> ) <%= num_diff("KE"-(k+1)) %>
-<% end %>
+                   * ( <%= fu %> )<%= nd_term("KE"-(k+1)) %>
+<% end -%>
        flux(KE  ,i,j) = 0.0_RP
     enddo
     enddo
@@ -739,6 +727,10 @@ contains
     !$omp end do nowait
 <%- if fuse_lu -%>
 #endif
+<%- end -%>
+<%- end; @nd = true -%>
+<%- if nds.size > 1 -%>
+    end if
 <%- end -%>
 
     !$acc end data
@@ -749,7 +741,7 @@ contains
 #endif
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxZ_XYZ_<%=@scheme%>
+  end subroutine ATMOS_DYN_FVM_flux<%=mfn%>Z_XYZ_<%=@scheme%>
 <% [
      ["X", 1, 0],
      ["Y", 0, 1]
@@ -757,29 +749,37 @@ contains
 %>
   !-----------------------------------------------------------------------------
   !> calculation <%=dir%>-flux at XYZ
-  subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYZ_<%=@scheme%>( &
+  subroutine ATMOS_DYN_FVM_flux<%=mfn%><%=dir%>_XYZ_<%=@scheme%>( &
        flux,              &
-       mflx, val, GSQRT,  &
+       mflx, val,         &
        num_diff,          &
        CDZ,               &
-       IIS, IIE, JJS, JJE )
+       IIS, IIE, JJS, JJE, &
+       FLAG_NUM_DIFF      )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
     real(RP), intent(in)  :: mflx    (KA,IA,JA)
     real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ(KA)
     integer,  intent(in)  :: IIS, IIE, JJS, JJE
+    logical,  intent(in)  :: FLAG_NUM_DIFF !< <%= nds.size > 1 ? nd_doc : "not used (no numerical diffusion in the first-order upwind fluxes)" %>
 
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
+<%- if nds.size > 1 -%>
+    if ( FLAG_NUM_DIFF ) then
+<%- end -%>
+<%- nds.each do |nd| @nd = nd -%>
+<%- unless nd -%>
+    else ! without the numerical diffusion
+<%- end -%>
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,GSQRT,num_diff)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux<%= @nd ? ",num_diff" : "" %>)
     !$acc parallel loop collapse(3) async
     do j = JJS<%=-j%>, JJE
     do i = IIS<%=-i%>, IIE
@@ -793,327 +793,146 @@ contains
 #endif
        vel = mflx(k,i,j)
        flux(k,i,j) = vel &
-                   * ( <%=flux("vel", order, i+j*2)%> ) <%= num_diff() %>
+                   * ( <%=flux("vel", order, i+j*2)%> )<%= nd_term() %>
     enddo
     enddo
     enddo
+<%- end; @nd = true -%>
+<%- if nds.size > 1 -%>
+    end if
+<%- end -%>
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
     return
-  end subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYZ_<%=@scheme%>
+  end subroutine ATMOS_DYN_FVM_flux<%=mfn%><%=dir%>_XYZ_<%=@scheme%>
 <% end %>
 <%# end X Y loop %>
   !-----------------------------------------------------------------------------
-  !> calculation z-flux at XYW
-  subroutine ATMOS_DYN_FVM_fluxZ_XYW_<%=@scheme%>( &
-       flux,              &
-       mom, val, DENS,    &
-       GSQRT, J33G,       &
-       num_diff,          &
-       CDZ, FDZ,          &
-       dtrk,              &
-       IIS, IIE, JJS, JJE )
-    implicit none
+  ! Momentum fluxes in the mass-flux form (issue #3869)
+  !
+  ! The fluxes of MOMZ (at XYW), MOMX (at UYZ) and MOMY (at XVZ) through the faces of their cells,
+  ! integrated over the faces [kg m/s2]: flux = mm * I[val] (+ num_diff), where
+  ! - mm [kg/s] is the mass flux through the face. A face of the cell of a momentum is made up of
+  !   two halves of faces of the two cells at XYZ that the cell of the momentum spans, so mm is the
+  !   plain mean of the mass fluxes through these two faces (also in z on a stretched grid: the faces
+  !   at the full levels are at the centres of the cells of MOMZ).
+  ! - I[val] is the velocity at the face, interpolated with the stencil and the order of the scheme (those of
+  !   the fluxes of the scalars at XYZ above, with the orders near KS and KE given in each routine); the upwind
+  !   schemes take the upwind side by the sign of mm.
+  ! The arguments:
+  ! - mflx: the mass flux through the faces of the cells at XYZ [kg/s]: X at UYZ (fluxMFX_*),
+  !   Y at XVZ (fluxMFY_*), or the total contravariant vertical mass flux Z at XYW (fluxMFZ_*),
+  !   including the parts of J13G and J23G. Z must be zero at KS-1 and KE (the boundary faces):
+  !   it is not checked, and Z(KS-1) and Z(KE) are read only by the fused OpenACC kernels, which do not use them.
+  ! - val: the velocity at the point of the momentum [m/s] (u at UYZ, v at XVZ, w at XYW).
+  ! - num_diff: the flux of the numerical diffusion integrated over the face [kg m/s2], added as is
+  !   (not multiplied by GSQRT), as in ATMOS_DYN_FVM_fluxMF[ZXY]_XYZ_<scheme> of the scalars. It is indexed by
+  !   the index of the loop (given in each routine) and not used by UD1. Each routine gives the factor with
+  !   which a num_diff ND of the momentum form (the flux per unit area divided by GSQRT, as in the
+  !   routines of the momentum form removed in issue #3869, at the same index) gives the same flux:
+  !   num_diff = ND * factor. The factors follow from the volumes of the cells of the momenta in the
+  !   dynamical cores (e.g. scale_atmos_dyn_tstep_short_fvm_hevi).
+  ! With val uniform (U) and num_diff = 0, every flux is U * mm (the weights of the interpolations sum to one),
+  ! so the convergence of the fluxes of a momentum is U times the mean of the convergences of the mass
+  ! fluxes of its two cells at XYZ: d(M u)/dt = U dM/dt for the mass M of the cell of the momentum.
+  ! The routines read mflx one point beyond the range of the faces in the direction of the
+  ! staggering of the momentum, and val over the stencils of the scheme.
 
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    real(RP), intent(in)  :: FDZ     (KA-1)
-    real(RP), intent(in)  :: dtrk
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    ! note than z-index is added by -1
-
-    !$omp parallel default(none) private(i,j,k,vel)  &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,flux,J33G,GSQRT,num_diff,DENS,FDZ,dtrk)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ, FDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS<%=nh+1%>, KE<%=-[nh,1].max%>
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k-1,i,j) )
-       call CHECK( __LINE__, mom(k  ,i,j) )
-<% (nh+1).times do |k| %>
-       call CHECK( __LINE__, val(k<%=-k-1%>,i,j) )
-       call CHECK( __LINE__, val(k<%=k%>,i,j) )
-<% end %>
-#endif
-       vel = <%= interp("mom", "XYW", "XYZ") %> &
-           / DENS(k,i,j)
-       flux(k-1,i,j) = J33G * vel &
-                   * ( <%= flux("vel", order, 0, "k-1") %> ) <%= num_diff() %>
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-<% if nh >= 1 %>
-<%- 0.upto(2*nh-1+order%2) do |k| -%>
-       call CHECK( __LINE__, val(KS<%=k%>,i,j) )
-<%- end -%>
-<% end %>
-<% if nh >= 2 %>
-<%- (2*nh-1+order%2).downto(1) do |k| -%>
-       call CHECK( __LINE__, val(KE<%=-k%>,i,j) )
-<%- end -%>
-<% end %>
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
-       ! The flux at KS can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP ! k = KS
-<% nh.times do |k| %>
-       vel = <%= interp("mom", "XYW", "XYZ", "KS"+(k+1)) %> &
-           / DENS(KS<%=k+1%>,i,j)
-       flux(KS<%=k%>,i,j) = J33G * vel &
-                   * ( <%= flux("vel", [[order-(nh-k)*2,[order,2].min].max,[order-(nh-k-1)*2,[order,2].min].max], 0, "KS"+k) %> ) <%= num_diff("KS"+(k+1)) %> ! k = KS<%=k+1%>
-<% end %>
-
-<% (nh-2).downto(0) do |k| %>
-       vel = <%= interp("mom", "XYW", "XYZ", "KE"-(k+1)) %> &
-           / DENS(KE-1,i,j)
-       flux(KE<%=-(k+2)%>,i,j) = J33G * vel &
-                   * ( <%= flux("vel", [[order-(nh-(k+2))*2,[order,2].min].max,[order-(nh-(k+1))*2,[order,2].min].max], 0, "KE"-(k+2)) %> ) <%= num_diff("KE"-(k+1)) %> ! k = KE<%=-(k+1)%>
-<% end %>
-       flux(KE-1,i,j) = 0.0_RP ! k = KE
-       flux(KE  ,i,j) = 0.0_RP ! k = KE+1
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxZ_XYW_<%=@scheme%>
-
-<% [
-     ["J13", "UYZ", 1,0],
-     ["J23", "XVZ", 0,1]
-   ].each do |dir, uv, i, j|
-%>
   !-----------------------------------------------------------------------------
-  !> calculation <%=dir%>-flux at XYW
-  subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYW_<%=@scheme%>( &
+  !> vertical flux of MOMZ at XYZ in the mass-flux form (issue #3869)
+  !!
+  !! flux(k-1,i,j) is the flux through the face at the full level k (between the half levels k-1 and k),
+  !! with mm = 0.5 * ( mflx(k-1,i,j) + mflx(k,i,j) ), for k = KS to KE, i = IIS to IIE, j = JJS to JJE;
+  !! flux(KE,i,j) = 0. Neither val(KS-1) nor val(KE) (w at the boundary faces) is read: over topography
+  !! w at the surface is not zero (only the mass flux normal to it is).
+<% if nh >= 1 -%>
+  !! Near the boundaries the order is reduced so that the stencils use neither val(KS-1) and val(KE)
+  !! nor the values beyond them; the bottom and top boundaries are thus treated in the same
+  !! (mirror-symmetric) way.
+<%   if short_w -%>
+  !! When KMAX < <%=format("%d",kmin_w)%> (and KMAX >= 3), the stencils of this scheme do not fit in KS to KE-1, and the
+  !! routine calls ATMOS_DYN_FVM_fluxMFZ_XYW_<%=lower%> (issue #3871).
+<%   end -%>
+<%   if kmin_w < 2*nh+2 -%>
+  !! When KMAX = <%=format("%d",2*nh+1)%>, the two boundary blocks share their innermost level (k = KE<%=-nh%>), which is
+  !! left to the bottom block (the orders of the two blocks are equal there).
+<%   end -%>
+<% end -%>
+  !! At KS and KE (flux(KS-1) and flux(KE-1)), which are inside the domain, half a layer from the boundary
+  !! faces, mm is 0.5 * mflx(KS) and 0.5 * mflx(KE-1) (Z is zero at KS-1 and KE), and the face value is
+  !! extrapolated linearly from the two nearest half levels (val(KS) and val(KE-1) for UD1; see
+  !! bnd_face_weights); num_diff is not added there. Since these fluxes are not zero, the vertical advection
+  !! does not conserve the vertical sum of MOMZ exactly: it exchanges MOMZ with the half layers between KS and
+  !! the bottom boundary face and between KE and the top one, which are not in the cells of MOMZ.
+  !! When KMAX < 3, flux(KS-1:KE,i,j) = 0, and neither mflx nor val is read.
+  !! num_diff(k,i,j) is added to flux(k-1,i,j), for k = KS+1 to KE-1; the factor of a num_diff of the momentum
+  !! form is GSQRT(k,i,j,I_XYZ) * CDX(i) * CDY(j) / ( MAPF(i,j,1,I_XY) * MAPF(i,j,2,I_XY) ).
+  !! mflx and val are read at KS to KE-1.
+  !! CDZ is used for the face values at KS and KE; TwoD is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFZ_XYW_<%=@scheme%>( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, <%=dir%>G, RMAPF, &
+       mflx, val,         &
+       num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: <%=dir%>G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,<%=dir%>G,RMAPF)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, <%=dir%>G, RMAPF, CDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS<%=[nh,2].max%>, KE<%=-[nh,1].max%>
-       vel = <%= interp("mom", uv, "XYZ") %> &
-           / DENS(k,i,j)
-       vel = vel * <%=dir%>G(k,i,j)
-       flux(k-1,i,j) = vel * RMAPF(i,j,<%=i*2+j%>) &
-                   * ( <%= flux("vel", order, 0, "k-1") %> )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
-       ! The flux at KS can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP ! k = KS
-
-       ! physically incorrect but for numerical stability
-       vel = ( <%= interp("mom", uv, "XYZ", "KS+1") %> / DENS(KS+1,i,j) &
-             + <%= interp("mom", uv, "XYZ", "KS"  ) %> / DENS(KS  ,i,j) ) * 0.5_RP
-!       vel = <%= interp("mom", uv, "XYZ", "KS+1") %> &
-!           / DENS(KS+1,i,j)
-       vel = vel * <%=dir%>G(KS+1,i,j)
-       flux(KS,i,j) =  vel * RMAPF(i,j,<%=i*2+j%>) &
-                   * ( <%= flux("vel", [[order-nh*2,[order,2].min].max,[order-(nh-1)*2,[order,2].min].max], 0, "KS") %> ) ! k = KS+1
-<%   for k in 1...(nh-1) %>
-       vel = <%= interp("mom", uv, "XYZ", "KS"+(k+1)) %> &
-           / DENS(KS<%=k+1%>,i,j)
-       vel = vel * <%=dir%>G(KS<%k+1%>,i,j)
-       flux(KS<%=k%>,i,j) = vel * RMAPF(i,j,<%=i*2+j%>) &
-                   * ( <%= flux("vel", [[order-(nh-k)*2,[order,2].min].max,[order-(nh-k-1)*2,[order,2].min].max], 0, "KS"+k) %> ) ! k = KS<%=k+1%>
-<%   end %>
-<%   (nh-1).times do |k| %>
-       vel = <%= interp("mom", uv, "XYZ", "KE"-(k+1)) %> &
-           / DENS(KE<%=-k-1%>,i,j)
-       vel = vel * <%=dir%>G(KE<%=-k-1%>,i,j)
-       flux(KE<%=-k-2%>,i,j) = vel * RMAPF(i,j,<%=i*2+j%>) &
-                   * ( <%= flux("vel", [[order-(nh-k-1)*2,[order,2].min].max,[order-(nh-k)*2,[order,2].min].max], 0, "KE"-(k+2)) %> ) ! k = KE<%=-k-3%>
-<%   end %>
-       flux(KE-1,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-
-    return
-  end subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYW_<%=@scheme%>
-<% end # J13, J23 loop %>
-<%
-  # body of the fused vertical flux of rho*w at the full level k (flux index k-1) with the scheme ord;
-  # j13: with the part of J13G (3-D)
-  zj_xyw_level = lambda do |k, ord, j13, ind|
-    s = []
-    s << "vel = #{interp("momz", "XYW", "XYZ", k)} &"
-    s << "    / DENS(#{k},i,j)"
-    s << "vz = J33G * vel"
-    if j13
-      s << "vx = #{interp("momx", "UYZ", "XYZ", k)} &"
-      s << "   / DENS(#{k},i,j)"
-      s << "vx = vx * J13G(#{k},i,j)"
-      s << "vx = vx * MAPF(i,j,1)"
-    end
-    s << "vy = #{interp("momy", "XVZ", "XYZ", k)} &"
-    s << "   / DENS(#{k},i,j)"
-    s << "vy = vy * J23G(#{k},i,j)"
-    s << "vy = vy * MAPF(i,j,2)"
-    s << ( j13 ? "vt = vz + vx + vy" : "vt = vz + vy" ) if order.odd? # the face value of the central schemes does not depend on it
-    s << "fv = #{flux("vt", ord, 0, k-1)}"
-    s << "flux(#{k-1},i,j) = vz * fv #{num_diff(k)}".rstrip
-    s << "fluxJ13(#{k-1},i,j) = vx * fv" if j13
-    s << "fluxJ23(#{k-1},i,j) = vy * fv"
-    s.join("\n").gsub(/^/, ind)
-  end
--%>
-  !-----------------------------------------------------------------------------
-  !> calculation of the vertical flux at XYW: the three parts with one face value
-  !!
-  !! The three parts of the vertical flux of rho*w, those of ATMOS_DYN_FVM_fluxZ_XYW_<%=@scheme%> (flux),
-  !! ATMOS_DYN_FVM_fluxJ13_XYW_<%=@scheme%> (fluxJ13) and ATMOS_DYN_FVM_fluxJ23_XYW_<%=@scheme%> (fluxJ23), are computed
-<% if order.odd? -%>
-  !! with one face value, whose upwind side is taken by the sign of the total contravariant vertical velocity
-  !! J33G w + m_x J13G u + m_y J23G v, the sum of the velocities that multiply the face value in the three parts
-  !! (issue #3754). The sum of the parts is then the flux of the total velocity at every level, including those
-  !! where the order is reduced, and it vanishes for flow along the coordinate surfaces.
-  !! Each part is the flux of the separate routine when its own velocity has the sign of the total one.
-<% else -%>
-  !! with one face value (issue #3754). With the central scheme the face value does not depend on the velocity,
-  !! so the parts are those of the separate routines, except for the rounding.
-<% end -%>
-  !! The orders at the levels are those of ATMOS_DYN_FVM_fluxZ_XYW_<%=@scheme%>, and the fluxes at the full levels KS and KE,
-  !! whose face value does not depend on the direction, are those of the separate routines.
-  !! With TwoD, the part of J13G is not computed (fluxJ13 is not changed), and momx is not used.
-  subroutine ATMOS_DYN_FVM_fluxZJ_XYW_<%=@scheme%>( &
-       flux, fluxJ13, fluxJ23,   &
-       momz, momx, momy, val,    &
-       DENS, GSQRT,              &
-       J33G, J13G, J23G, MAPF,   &
-       num_diff,                 &
-       CDZ, FDZ, dtrk, TwoD,     &
-       IIS, IIE, JJS, JJE        )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ13 (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ23 (KA,IA,JA)
-    real(RP), intent(in)  :: momz    (KA,IA,JA)
-    real(RP), intent(in)  :: momx    (KA,IA,JA)
-    real(RP), intent(in)  :: momy    (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: MAPF    (   IA,JA,2) !< map factor
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< total vertical mass flux at XYW [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< vertical velocity at XYW [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
-    real(RP), intent(in)  :: FDZ     (KA-1)
-    real(RP), intent(in)  :: dtrk
     logical,  intent(in)  :: TwoD
     integer,  intent(in)  :: IIS, IIE, JJS, JJE
 
     real(RP) :: vel
-    real(RP) :: vz, vx, vy ! velocities of the parts: J33G w, m_x J13G u, m_y J23G v
-<% if order.odd? -%>
-    real(RP) :: vt         ! total contravariant vertical velocity
-<% end -%>
-    real(RP) :: fv         ! face value
 <% if order > 1 -%>
     real(RP) :: wlo, wup ! weights of the extrapolation of the face values at KS and KE
 <% end -%>
-    real(RP) :: cl(3), cu(3) ! weights of the velocities at KS and KE
-    real(RP) :: cl1, cl2, cl3, cu1, cu2, cu3 ! the same as scalars, passed to the async kernel by value
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
+    if ( KE - KS < 2 ) then
+       ! KMAX < 3: all the fluxes are zero, and neither mflx nor val is read
+       !$acc data copy(flux)
+       !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
+       !$omp shared(JJS,JJE,IIS,IIE,KS,KE,flux)
+       !$acc parallel loop collapse(3) async
+       do j = JJS, JJE
+       do i = IIS, IIE
+       do k = KS-1, KE
+          flux(k,i,j) = 0.0_RP
+       enddo
+       enddo
+       enddo
+       !$acc end data
+       return
+    end if
+<% if short_w -%>
+
+    if ( KE - KS + 1 < <%=format("%d",kmin_w)%> ) then
+       ! short column (issue #3871): the stencils of this scheme do not fit in KS to KE-1
+       call ATMOS_DYN_FVM_fluxMFZ_XYW_<%=lower%>( flux, mflx, val, num_diff, CDZ, TwoD, &
+                                                IIS, IIE, JJS, JJE )
+       return
+    end if
+<% end -%>
+
 <% if order > 1 -%>
     call bnd_face_weights( CDZ, wlo, wup )
-<% end -%>
-    call bnd_extrap_weights( CDZ, cl, cu )
-    cl1 = cl(1); cl2 = cl(2); cl3 = cl(3)
-    cu1 = cu(1); cu2 = cu(2); cu3 = cu(3)
 
-    !$omp parallel default(none) private(i,j,k,vel,vz,vx,vy<%= order.odd? ? ",vt" : "" %>,fv) &
+<% end -%>
+    ! note than z-index is added by -1
+
+    !$omp parallel default(none) private(i,j,k,vel)  &
 <% if order > 1 -%>
     !$omp shared(wlo,wup) &
 <% end -%>
-    !$omp shared(cl1,cl2,cl3,cu1,cu2,cu3,TwoD) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,momz,momx,momy,val,DENS,GSQRT,J33G,J13G,J23G,MAPF,num_diff) &
-    !$omp shared(flux,fluxJ13,fluxJ23)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
 
-    !$acc data copy(flux, fluxJ13, fluxJ23) &
-    !$acc      copyin(momz, momx, momy, val, DENS, GSQRT, J13G, J23G, MAPF, num_diff, CDZ, FDZ)
-
-<% [ [false, "if ( .not. TwoD ) then"], [true, "else ! TwoD: without the part of J13G"] ].each do |twod, cond| -%>
-    <%= cond %>
+    !$acc data copy(flux) copyin(mflx, val, num_diff, CDZ)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
     !$acc parallel loop collapse(3) async
@@ -1121,20 +940,16 @@ contains
     do i = IIS, IIE
     do k = KS<%=nh+1%>, max( KE<%=-(nh+1)%>, KS<%=nh%> )
 #ifdef DEBUG
-       call CHECK( __LINE__, momz(k-1,i,j) )
-       call CHECK( __LINE__, momz(k  ,i,j) )
-<% unless twod -%>
-       call CHECK( __LINE__, momx(k,i  ,j) )
-       call CHECK( __LINE__, momx(k,i-1,j) )
-<% end -%>
-       call CHECK( __LINE__, momy(k,i,j  ) )
-       call CHECK( __LINE__, momy(k,i,j-1) )
+       call CHECK( __LINE__, mflx(k-1,i,j) )
+       call CHECK( __LINE__, mflx(k  ,i,j) )
 <% (nh+1).times do |k| -%>
        call CHECK( __LINE__, val(k<%=-k-1%>,i,j) )
        call CHECK( __LINE__, val(k<%=k%>,i,j) )
 <% end -%>
 #endif
-<%= zj_xyw_level.call("k", order, !twod, "       ") %>
+       vel = <%= interp("mflx", "XYW", "XYZ") %>
+       flux(k-1,i,j) = vel &
+                   * ( <%= flux("vel", order, 0, "k-1") %> ) <%= num_diff_mf() %>
     enddo
     enddo
     enddo
@@ -1148,155 +963,121 @@ contains
     !$acc loop independent collapse(2)
     do j = JJS, JJE
     do i = IIS, IIE
-#ifdef DEBUG
+       ! The fluxes at KS and KE (flux(KS-1), flux(KE-1)) are set at the end of this block.
 <% if nh >= 1 -%>
-<%- 0.upto(2*nh-1+order%2) do |k| -%>
-       call CHECK( __LINE__, val(KS<%=k%>,i,j) )
-<%- end -%>
-<%- (2*nh-1+order%2).downto(0) do |k| -%>
-       call CHECK( __LINE__, val(KE<%=-k-1%>,i,j) )
-<%- end -%>
-<% end -%>
-#endif
-       ! The fluxes at KS and KE are set last: the boundary levels overlap them when KMAX is small.
-<% nh.times do |k| -%>
-       ! k = KS<%=k+1%>
-<%= zj_xyw_level.call("KS"+(k+1), order_lo(order, nh, k), !twod, "       ") %>
-<% end -%>
-<% (nh-1).downto(0) do |k| -%>
-<%   if k == nh-1 -%>
-       ! this level is left to the bottom block when the blocks overlap (KMAX < <%=format("%d",2*nh+2)%>)
-       if ( KE<%=-(nh+1)%> > KS<%=nh-1%> ) then
-          ! k = KE<%=-(k+1)%>
-<%= zj_xyw_level.call("KE"-(k+1), order_up(order, nh, k), !twod, "          ") %>
-       end if
+       ! At KS+1+kk the scheme of the face KS+1/2+kk is used, and at KE-1-kk that of the face
+       ! KE-1/2-kk, so that neither val(KS-1) nor val(KE) is used.
+<%   if kmin_w < 2*nh+2 -%>
+       ! The points read are checked at each level: the levels of the two blocks overlap when KMAX is small.
 <%   else -%>
-       ! k = KE<%=-(k+1)%>
-<%= zj_xyw_level.call("KE"-(k+1), order_up(order, nh, k), !twod, "       ") %>
+       ! The points read are checked at each level.
 <%   end -%>
 <% end -%>
-       ! k = KS and KE: as ATMOS_DYN_FVM_fluxZ_XYW_<%=@scheme%> and ATMOS_DYN_FVM_fluxJ13_XYW_<%=@scheme%>
-       if ( KE - KS >= 2 ) then
-#ifdef DEBUG
-          call CHECK( __LINE__, momz(KS  ,i,j) )
-          call CHECK( __LINE__, momz(KE-1,i,j) )
-          call CHECK( __LINE__, val(KS  ,i,j) )
-          call CHECK( __LINE__, val(KS+1,i,j) )
-          call CHECK( __LINE__, val(KE-1,i,j) )
-          call CHECK( __LINE__, val(KE-2,i,j) )
-#endif
-          fv = <%= face_bnd(order, false) %>
-          vel = 0.5_RP * momz(KS,i,j) / DENS(KS,i,j)
-          flux(KS-1,i,j) = J33G * vel * fv ! k = KS
-<% unless twod -%>
-          vel = ( cl1 * J13G(KS  ,i,j) * <%= interp("momx", "UYZ", "XYZ", "KS") %> &
-                + cl2 * J13G(KS+1,i,j) * <%= interp("momx", "UYZ", "XYZ", "KS+1") %> &
-                + cl3 * J13G(KS+2,i,j) * <%= interp("momx", "UYZ", "XYZ", "KS+2") %> ) &
-              / DENS(KS,i,j)
-          fluxJ13(KS-1,i,j) = vel * MAPF(i,j,1) * fv
+<% nh.times do |k|
+     mmx = interp("mflx", "XYW", "XYZ", "KS"+(k+1))
+     fx = flux("vel", order_lo(order, nh, k), 0, "KS"+k) -%>
+<%= mf_level_checks.call([mmx, fx], "       ") %>
+       vel = <%= mmx %>
+       flux(KS<%=k%>,i,j) = vel &
+                   * ( <%= fx %> ) <%= num_diff_mf("KS"+(k+1)) %> ! k = KS<%=k+1%>
 <% end -%>
-          vel = ( cl1 * J23G(KS  ,i,j) * <%= interp("momy", "XVZ", "XYZ", "KS") %> &
-                + cl2 * J23G(KS+1,i,j) * <%= interp("momy", "XVZ", "XYZ", "KS+1") %> &
-                + cl3 * J23G(KS+2,i,j) * <%= interp("momy", "XVZ", "XYZ", "KS+2") %> ) &
-              / DENS(KS,i,j)
-          fluxJ23(KS-1,i,j) = vel * MAPF(i,j,2) * fv
-          fv = <%= face_bnd(order, true) %>
-          vel = 0.5_RP * momz(KE-1,i,j) / DENS(KE,i,j)
-          flux(KE-1,i,j) = J33G * vel * fv ! k = KE
-<% unless twod -%>
-          vel = ( cu1 * J13G(KE  ,i,j) * <%= interp("momx", "UYZ", "XYZ", "KE") %> &
-                + cu2 * J13G(KE-1,i,j) * <%= interp("momx", "UYZ", "XYZ", "KE-1") %> &
-                + cu3 * J13G(KE-2,i,j) * <%= interp("momx", "UYZ", "XYZ", "KE-2") %> ) &
-              / DENS(KE,i,j)
-          fluxJ13(KE-1,i,j) = vel * MAPF(i,j,1) * fv
-<% end -%>
-          vel = ( cu1 * J23G(KE  ,i,j) * <%= interp("momy", "XVZ", "XYZ", "KE") %> &
-                + cu2 * J23G(KE-1,i,j) * <%= interp("momy", "XVZ", "XYZ", "KE-1") %> &
-                + cu3 * J23G(KE-2,i,j) * <%= interp("momy", "XVZ", "XYZ", "KE-2") %> ) &
-              / DENS(KE,i,j)
-          fluxJ23(KE-1,i,j) = vel * MAPF(i,j,2) * fv
-       else
-          flux   (KS-1,i,j) = 0.0_RP ! k = KS
-          flux   (KE-1,i,j) = 0.0_RP ! k = KE
-<% unless twod -%>
-          fluxJ13(KS-1,i,j) = 0.0_RP
-          fluxJ13(KE-1,i,j) = 0.0_RP
-<% end -%>
-          fluxJ23(KS-1,i,j) = 0.0_RP
-          fluxJ23(KE-1,i,j) = 0.0_RP
+<% (nh-1).downto(0) do |k|
+     mmx = interp("mflx", "XYW", "XYZ", "KE"-(k+1))
+     fx = flux("vel", order_up(order, nh, k), 0, "KE"-(k+2)) -%>
+<%   if k == nh-1 && kmin_w < 2*nh+2 -%>
+       ! this level is left to the bottom block when the blocks overlap (KMAX < <%=format("%d",2*nh+2)%>)
+       if ( KE<%=-(nh+1)%> > KS<%=nh-1%> ) then
+<%= mf_level_checks.call([mmx, fx], "          ") %>
+          vel = <%= mmx %>
+          flux(KE<%=-(k+2)%>,i,j) = vel &
+                      * ( <%= fx %> ) <%= num_diff_mf("KE"-(k+1)) %> ! k = KE<%=-(k+1)%>
        end if
+<%   else -%>
+<%= mf_level_checks.call([mmx, fx], "       ") %>
+       vel = <%= mmx %>
+       flux(KE<%=-(k+2)%>,i,j) = vel &
+                   * ( <%= fx %> ) <%= num_diff_mf("KE"-(k+1)) %> ! k = KE<%=-(k+1)%>
+<%   end -%>
+<% end -%>
+       ! k = KS and KE: the mass fluxes at the boundary faces are zero
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(KS  ,i,j) )
+       call CHECK( __LINE__, mflx(KE-1,i,j) )
+       call CHECK( __LINE__, val(KS  ,i,j) )
+       call CHECK( __LINE__, val(KS+1,i,j) )
+       call CHECK( __LINE__, val(KE-1,i,j) )
+       call CHECK( __LINE__, val(KE-2,i,j) )
+#endif
+       vel = 0.5_RP * mflx(KS,i,j)
+       flux(KS-1,i,j) = vel * ( <%= face_bnd(order, false) %> ) ! k = KS
+       vel = 0.5_RP * mflx(KE-1,i,j)
+       flux(KE-1,i,j) = vel * ( <%= face_bnd(order, true) %> ) ! k = KE
        flux(KE  ,i,j) = 0.0_RP ! k = KE+1
     enddo
     enddo
     !$acc end kernels
     !$omp end do nowait
 
-<% end -%>
-    end if
-
     !$acc end data
 
     !$omp end parallel
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxZJ_XYW_<%=@scheme%>
-
-
+  end subroutine ATMOS_DYN_FVM_fluxMFZ_XYW_<%=@scheme%>
 <% [
-     ["X", "UY", 1, 0],
-     ["Y", "XV", 0, 1]
-   ].each do |dir, xyz, i, j|
-  scalars_xyw = {}
-  mom_xyw = interp("mom", xyz+"Z", xyz+"W", "k", "i", "j", scalars_xyw)
-  dens_xyw = interp("DENS", "XYZ", xyz+"W", "k", "i", "j", scalars_xyw)
+     ["X", "UY", 1, 0, "GSQRT(k,i,j,I_UYW) * FDZ(k) * CDY(j)"],
+     ["Y", "XV", 0, 1, "GSQRT(k,i,j,I_XVW) * FDZ(k) * CDX(i)"]
+   ].each do |dir, xy, i, j, ndfac|
+  mm = "0.5_RP * ( mflx(k,i,j)+mflx(k+1,i,j) )"
 %>
+
   !-----------------------------------------------------------------------------
-  !> calculation <%=dir%>-flux at XYW
-  subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYW_<%=@scheme%>( &
+  !> <%= dir=="X" ? "x" : "y" %>-flux of MOMZ at <%=xy%>W in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j) with mm = <%= mm %>, for k = KS to KE-1,
+  !! <%= dir=="X" ? "i = IIS-1 to IIE, j = JJS to JJE" : "i = IIS to IIE, j = JJS-1 to JJE" %>; flux(KE,i,j) = 0.
+  !! mflx is read at KS to KE. num_diff(k,i,j) is added to flux(k,i,j); the factor of a num_diff of the
+  !! momentum form is <%= ndfac %>.
+<% if dir == "X" -%>
+  !! Not to be called in 2-D (IA = 1): the loop starts at i = IIS-1.
+<% end -%>
+  !! CDZ and TwoD are not used.
+  subroutine ATMOS_DYN_FVM_fluxMF<%=dir%>_XYW_<%=@scheme%>( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux <%= dir %> at <%= xy %>Z [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< vertical velocity at XYW [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
     integer,  intent(in)  :: IIS, IIE, JJS, JJE
 
     real(RP) :: vel
-<%= f2h_decls(scalars_xyw) %>
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
     !$omp parallel default(none) private(i,j,k,vel) &
-<%= f2h_privates(scalars_xyw) %>
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff) &
-    !$omp shared(CDZ)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
 
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, RMAPF, num_diff, CDZ)
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
 <%- if fuse -%>
 #ifdef _OPENACC
     ! The flux at KE is selected with merge() in the kernel for the inner levels
-    ! (see fluxZ_XYZ). The values in the halo are read but not used.
+    ! (see fluxMFZ_XYZ). The values in the halo are read but not used.
     !$acc parallel loop collapse(3) async
     do j = JJS<%=-j%>, JJE
     do i = IIS<%=-i%>, IIE
     do k = KS, KE
-<%= f2h_assigns(scalars_xyw, mom_xyw, dens_xyw) %>
-       vel = <%= mom_xyw %> &
-           / <%= dens_xyw %>
-       flux(k,i,j) = merge( GSQRT(k,i,j) * RMAPF(i,j,<%=i*2+j%>) * vel &
-                   * ( <%= flux("vel", order, i+2*j) %> ) <%= num_diff() %>, &
+       vel = <%= mm %>
+       flux(k,i,j) = merge( vel &
+                   * ( <%= flux("vel", order, i+2*j) %> ) <%= num_diff_mf() %>, &
                             0.0_RP, k <= KE-1 )
     enddo
     enddo
@@ -1309,18 +1090,15 @@ contains
     do i = IIS<%=-i%>, IIE
     do k = KS, KE-1
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k  ,i,j) )
-       call CHECK( __LINE__, mom(k+1,i,j) )
-<% (nh+1).times do |n| %>
+<%= mf_checks.call([mm], "       ") %>
+<% (nh+1).times do |n| -%>
        call CHECK( __LINE__, val(k,i<%=-n*i%>,j<%=-n*j%>) )
        call CHECK( __LINE__, val(k,i<%= (n+1)*i%>,j<%= (n+1)*j%>) )
-<% end %>
+<% end -%>
 #endif
-<%= f2h_assigns(scalars_xyw, mom_xyw, dens_xyw) %>
-       vel = <%= mom_xyw %> &
-           / <%= dens_xyw %>
-       flux(k,i,j) = GSQRT(k,i,j) * RMAPF(i,j,<%=i*2+j%>) * vel &
-                   * ( <%= flux("vel", order, i+2*j) %> ) <%= num_diff() %>
+       vel = <%= mm %>
+       flux(k,i,j) = vel &
+                   * ( <%= flux("vel", order, i+2*j) %> ) <%= num_diff_mf() %>
     enddo
     enddo
     enddo
@@ -1331,6 +1109,7 @@ contains
 
     !$omp do OMP_SCHEDULE_ collapse(2)
     !$acc kernels async
+    !$acc loop independent collapse(2)
     do j = JJS<%=-j%>, JJE
     do i = IIS<%=-i%>, IIE
        flux(KE,i,j) = 0.0_RP
@@ -1350,60 +1129,47 @@ contains
 #endif
 
     return
-  end subroutine ATMOS_DYN_FVM_flux<%=dir%>_XYW_<%=@scheme%>
-<% end # X Y loop %>
-
+  end subroutine ATMOS_DYN_FVM_fluxMF<%=dir%>_XYW_<%=@scheme%>
+<% end # X Y loop -%>
 <% [
      ["UY", 1, 0],
      ["XV", 0, 1],
    ].each do |uv, i, j|
-  scalars_z = {}
-  mom_xyw_k = nil
-  dens_xyw_k = nil
-  bnd_xyw = []
-  if i == 1
-    mom_xyw_k = interp("mom", "XYW", "XYW", "k", "i", "j", scalars_z)
-    dens_xyw_k = interp("DENS", "XYZ", "XYW", "k", "i", "j", scalars_z)
-    nh.times do |kk|
-      bnd_xyw << [
-        kk,
-        interp("mom", "XYW", "XYW", "KS"+kk, "i", "j", scalars_z),
-        interp("DENS", "XYZ", "XYW", "KS"+kk, "i", "j", scalars_z),
-        interp("mom", "XYW", "XYW", "KE"-(kk+1), "i", "j", scalars_z),
-        interp("DENS", "XYZ", "XYW", "KE"-(kk+1), "i", "j", scalars_z)
-      ]
-    end
-  end
-  mom_uvw_k = interp("mom", "XYW", uv+"W", "k", "i", "j", scalars_z)
-  dens_uvw_k = interp("DENS", "XYZ", uv+"W", "k", "i", "j", scalars_z)
-  bnd_uvw = []
-  nh.times do |kk|
-    bnd_uvw << [
-      kk,
-      interp("mom", "XYW", uv+"W", "KS"+kk, "i", "j", scalars_z),
-      interp("DENS", "XYZ", uv+"W", "KS"+kk, "i", "j", scalars_z),
-      interp("mom", "XYW", uv+"W", "KE"-(kk+1), "i", "j", scalars_z),
-      interp("DENS", "XYZ", uv+"W", "KE"-(kk+1), "i", "j", scalars_z)
-    ]
+  # mass flux at the face at the half level k
+  mm_z = lambda { |k| interp("mflx", "XYW", uv+"W", k) }
+  mm_z2d = lambda { |k| interp("mflx", "XYW", "XYW", k) }
+  if uv == "UY"
+    ndfac_z = "GSQRT(k,i,j,I_UYW) * FDX(i) * CDY(j) / ( MAPF(i,j,1,I_UY) * MAPF(i,j,2,I_UY) )"
+  else
+    ndfac_z = "GSQRT(k,i,j,I_XVW) * CDX(i) * FDY(j) / ( MAPF(i,j,1,I_XV) * MAPF(i,j,2,I_XV) )"
   end
 %>
+
   !-----------------------------------------------------------------------------
-  !> calculation z-flux at <%=uv%>
-  subroutine ATMOS_DYN_FVM_fluxZ_<%=uv%>Z_<%=@scheme%>( &
+  !> vertical flux of MOM<%= uv=="UY" ? "X" : "Y" %> at <%=uv%>W in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j) with mm = <%= mm_z.call("k") %>,
+  !! for k = KS to KE-1, i = IIS to IIE, j = JJS to JJE; flux(KS-1,i,j) = flux(KE,i,j) = 0.
+<% if i == 1 -%>
+  !! With TwoD, mm = mflx(k,i,j).
+<% end -%>
+  !! The orders at the levels are those of ATMOS_DYN_FVM_fluxMFZ_XYZ_<%=@scheme%> (reduced near KS and KE<% if nh >= 1 %>;
+  !! when KMAX = 2, flux(KS,i,j) is of the second order<% end %><% if short_uv %>; when KMAX < <%=format("%d",kmin_z)%>, the routine calls
+  !! ATMOS_DYN_FVM_fluxMFZ_<%=uv%>Z_<%=lower%>, issue #3871<% end %>), and val is used at KS to KE only.
+  !! mflx is read at KS to KE-1 (Z is zero at KS-1 and KE). num_diff(k,i,j) is added to flux(k,i,j);
+  !! the factor of a num_diff of the momentum form is <%= ndfac_z %>.
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFZ_<%=uv%>Z_<%=@scheme%>( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, J33G,       &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J33G
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< total vertical mass flux at XYW [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at <%=uv%>Z [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
@@ -1415,532 +1181,64 @@ contains
     real(RP) :: flo, fup, fin
 #endif
 <%- end -%>
-<%= f2h_decls(scalars_z) %>
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
+<% if nh >= 1 -%>
+    if ( KE - KS < 2 ) then
+       ! KMAX < 3: the stencils of the boundary levels would reach beyond the column;
+       ! the face KS+1/2 (KMAX = 2) with the second order
+       !$acc data copy(flux) copyin(mflx, val, num_diff)
+       !$omp parallel do default(none) private(i,j,vel) OMP_SCHEDULE_ collapse(2) &
+       !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff) &
+       !$omp shared(TwoD)
+       !$acc parallel loop collapse(2) async
+       do j = JJS, JJE
+       do i = IIS, IIE
+          flux(KS-1,i,j) = 0.0_RP
+          if ( KE > KS ) then
+<%   ms = mm_z.call("KS"); fs = flux("vel", 2, 0, "KS") -%>
+<%   if i == 1 -%>
+             if ( TwoD ) then
+<%= mf_level_checks.call([mm_z2d.call("KS"), fs], "                ") %>
+                vel = <%= mm_z2d.call("KS") %>
+             else
+<%= mf_level_checks.call([ms, fs], "                ") %>
+                vel = <%= ms %>
+             end if
+<%   else -%>
+<%= mf_level_checks.call([ms, fs], "             ") %>
+             vel = <%= ms %>
+<%   end -%>
+             flux(KS,i,j) = vel &
+                          * ( <%= fs %> ) <%= num_diff_mf("KS") %>
+          end if
+          flux(KE,i,j) = 0.0_RP
+       enddo
+       enddo
+       !$acc end data
+       return
+    end if
+<%   if short_uv -%>
+
+    if ( KE - KS + 1 < <%=format("%d",kmin_z)%> ) then
+       ! short column (issue #3871): the stencils of this scheme do not fit in KS to KE
+       call ATMOS_DYN_FVM_fluxMFZ_<%=uv%>Z_<%=lower%>( flux, mflx, val, num_diff, CDZ, TwoD, &
+                                                IIS, IIE, JJS, JJE )
+       return
+    end if
+<%   end -%>
+
+<% end -%>
     !$omp parallel default(none) private(i,j,k,vel) &
-<%= f2h_privates(scalars_z) %>
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J33G,GSQRT,num_diff) &
-    !$omp shared(CDZ,TwoD)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff) &
+    !$omp shared(TwoD)
 
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ)
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
-<% if i==1 %>
+<% if i==1 -%>
     if ( TwoD ) then
 
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-    do k = KS<%=nh%>, KE<%=-nh-1%>
-       i = IIS
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i,j) )
-<% (nh+1).times do |k| %>
-       call CHECK( __LINE__, val(k<%=-k%>,i,j) )
-       call CHECK( __LINE__, val(k<%=k+1%>,i,j) )
-<% end %>
-#endif
-<%= f2h_assigns(scalars_z, mom_xyw_k, dens_xyw_k) %>
-       vel = <%= mom_xyw_k %> &
-           / <%= dens_xyw_k %>
-       flux(k,i,j) = J33G * vel &
-                   * ( <%= flux("vel", order, 0) %> ) <%= num_diff() %>
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-       i = IIS
-#ifdef DEBUG
-<% nh.times do |k| %>
-       call CHECK( __LINE__, mom(KS<%=k%>,i  ,j) )
-       call CHECK( __LINE__, val(KS<%=k*2+1%>,i,j) )
-       call CHECK( __LINE__, val(KS<%=k*2%>,i,j) )
-<% end %>
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-<% bnd_xyw.each do |kk, mks, dks, mke, dke| %>
-<%= f2h_assigns(scalars_z, mks, dks) %>
-       vel = <%= mks %> &
-           / <%= dks %>
-       flux(KS<%=kk%>,i,j) = J33G * vel &
-                   * ( <%= flux("vel", [[order-(nh-kk)*2,[order,2].min].max,[order-(nh-kk-1)*2,[order,2].min].max], 0, "KS"+kk) %> ) <%= num_diff("KS"+kk) %>
-<%= f2h_assigns(scalars_z, mke, dke) %>
-       vel = <%= mke %> &
-           / <%= dke %>
-       flux(KE<%=-kk-1%>,i,j) = J33G * vel &
-                   * ( <%= flux("vel", [[order-(nh-kk-1)*2,[order,2].min].max,[order-(nh-kk)*2,[order,2].min].max], 0, "KE"-(kk+1)) %> ) <%= num_diff("KE"-(kk+1)) %>
-<% end %>
-       flux(KE,i,j) = 0.0_RP
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    else
-
-<% end %>
-<%- if fuse_lu -%>
-#ifdef _OPENACC
-    ! The fluxes at the boundary levels are selected with merge() in the kernel for
-    ! the inner levels (see fluxZ_XYZ).
-    ! The values in the halo are read but not used.
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS-1, KE
-<%= f2h_assigns(scalars_z, mom_uvw_k, dens_uvw_k) %>
-       vel = <%= mom_uvw_k %> &
-           / <%= dens_uvw_k %>
-       flo = <%= flux_bnd("vel", order_lo(order, nh), 0) %>
-       fup = <%= flux_bnd("vel", order_up(order, nh), 0) %>
-       fin = <%= flux("vel", order, 0) %>
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(k,i,j) = merge( J33G * vel &
-                   * ( merge( fup, merge( flo, fin, k == KS ), k == KE-1 ) ) <%= num_diff() %>, &
-                            0.0_RP, KS <= k .and. k <= KE-1 )
-    enddo
-    enddo
-    enddo
-#else
-<%- end -%>
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS<%=nh%>, KE<%=-nh-1%>
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i,j) )
-       call CHECK( __LINE__, mom(k,i<%=i%>,j<%=j%>) )
-<% (nh+1).times do |k| %>
-       call CHECK( __LINE__, val(k<%=-k%>,i,j) )
-       call CHECK( __LINE__, val(k<%=k+1%>,i,j) )
-<% end %>
-#endif
-<%= f2h_assigns(scalars_z, mom_uvw_k, dens_uvw_k) %>
-       vel = <%= mom_uvw_k %> &
-           / <%= dens_uvw_k %>
-       flux(k,i,j) = J33G * vel &
-                   * ( <%= flux("vel", order, 0) %> ) <%= num_diff() %>
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-<% nh.times do |k| %>
-       call CHECK( __LINE__, mom(KS<%=k%>,i  ,j) )
-       call CHECK( __LINE__, mom(KS<%=k%>,i<%=i%>,j<%=j%>) )
-       call CHECK( __LINE__, val(KS<%=k*2+1%>,i,j) )
-       call CHECK( __LINE__, val(KS<%=k*2%>,i,j) )
-<% end %>
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-<% bnd_uvw.each do |kk, mks, dks, mke, dke| %>
-<%= f2h_assigns(scalars_z, mks, dks) %>
-       vel = <%= mks %> &
-           / <%= dks %>
-       flux(KS<%=kk%>,i,j) = J33G * vel &
-                   * ( <%= flux("vel", [[order-(nh-kk)*2,[order,2].min].max,[order-(nh-kk-1)*2,[order,2].min].max], 0, "KS"+kk) %> ) <%= num_diff("KS"+kk) %>
-<%= f2h_assigns(scalars_z, mke, dke) %>
-       vel = <%= mke %> &
-           / <%= dke %>
-       flux(KE<%=-kk-1%>,i,j) = J33G * vel &
-                   * ( <%= flux("vel", [[order-(nh-kk-1)*2,[order,2].min].max,[order-(nh-kk)*2,[order,2].min].max], 0, "KE"-(kk+1)) %> ) <%= num_diff("KE"-(kk+1)) %>
-<% end %>
-       flux(KE,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-<%- if fuse_lu -%>
-#endif
-<%- end -%>
-<% if i==1 %>
-    end if
-<% end %>
-
-    !$acc end data
-
-    !$omp end parallel
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxZ_<%=uv%>Z_<%=@scheme%>
-<% [
-     ["J13", "UYZ", 2],
-     ["J23", "XVZ", 1]
-   ].each do |dir, xyz, im|
-  scalars_j = {}
-  mom_xyw_k = nil
-  dens_xyw_k = nil
-  bnd_xyw = []
-  if i == 1 && im == 1
-    mom_xyw_k = interp("mom", xyz, "XYW", "k", "i", "j", scalars_j)
-    dens_xyw_k = interp("DENS", "XYZ", "XYW", "k", "i", "j", scalars_j)
-    nh.times do |kk|
-      bnd_xyw << [
-        kk,
-        interp("mom", xyz, "XYW", "KS"+kk, "i", "j", scalars_j),
-        interp("DENS", "XYZ", "XYW", "KS"+kk, "i", "j", scalars_j),
-        interp("mom", xyz, "XYW", "KE"-(kk+1), "i", "j", scalars_j),
-        interp("DENS", "XYZ", "XYW", "KE"-(kk+1), "i", "j", scalars_j)
-      ]
-    end
-  end
-  mom_uvw_k = interp("mom", xyz, uv+"W", "k", "i", "j", scalars_j)
-  dens_uvw_k = interp("DENS", "XYZ", uv+"W", "k", "i", "j", scalars_j)
-  bnd_uvw = []
-  nh.times do |kk|
-    bnd_uvw << [
-      kk,
-      interp("mom", xyz, uv+"W", "KS"+kk, "i", "j", scalars_j),
-      interp("DENS", "XYZ", uv+"W", "KS"+kk, "i", "j", scalars_j),
-      interp("mom", xyz, uv+"W", "KE"-(kk+1), "i", "j", scalars_j),
-      interp("DENS", "XYZ", uv+"W", "KE"-(kk+1), "i", "j", scalars_j)
-    ]
-  end
-  # the metric is used only for the F2H weights here, so take the precomputed weights instead
-  scalars_j.each_value { |info| info[:expr] = info[:expr].sub(/F2H\(([^,]+),[^)]*\)/) { "F2HW(#{$1},i,j)" } }
-%>
-  !-----------------------------------------------------------------------------
-  !> calculation <%=dir%>-flux at <%=uv%>Z
-  subroutine ATMOS_DYN_FVM_flux<%=dir%>_<%=uv%>Z_<%=@scheme%>( &
-       flux,              &
-       mom, val, DENS,    &
-       F2HW, <%=dir%>G, RMAPF, &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1
-    real(RP), intent(in)  :: <%=dir%>G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-<%- if fuse_lu -%>
-#ifdef _OPENACC
-    real(RP) :: flo, fup, fin
-#endif
-<%- end -%>
-<%= f2h_decls(scalars_j) %>
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-<%= f2h_privates(scalars_j) %>
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,<%=dir%>G,RMAPF) &
-    !$omp shared(F2HW,CDZ,TwoD)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, F2HW, <%=dir%>G, RMAPF, CDZ)
-
-<% if i==1 && im==1 %>
-    if ( TwoD ) then
-
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-    do k = KS<%=nh%>, KE<%=-nh-1%>
-       i = IIS
-<%= f2h_assigns(scalars_j, mom_xyw_k, dens_xyw_k) %>
-       vel = <%= mom_xyw_k %> &
-           / <%= dens_xyw_k %>
-       vel = vel * <%=dir%>G(k,i,j)
-       flux(k,i,j) = vel * ( <%= flux("vel", order, 0) %> )
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-       i = IIS
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-<% bnd_xyw.each do |kk, mks, dks, mke, dke| %>
-<%= f2h_assigns(scalars_j, mks, dks) %>
-       vel = <%= mks %> &
-           / <%= dks %>
-       vel = vel * <%=dir%>G(KS<%=kk%>,i,j)
-       flux(KS<%=kk%>,i,j) = vel * RMAPF(i,j,<%=im%>) &
-                   * ( <%= flux("vel", [[order-(nh-kk)*2,[order,2].min].max,[order-(nh-kk-1)*2,[order,2].min].max], 0, "KS"+kk) %> )
-
-<%= f2h_assigns(scalars_j, mke, dke) %>
-       vel = <%= mke %> &
-           / <%= dke %>
-       vel = vel * <%=dir%>G(KE<%=-kk-1%>,i,j)
-       flux(KE<%=-kk-1%>,i,j) = vel * RMAPF(i,j,<%=im%>) &
-                   * ( <%= flux("vel", [[order-(nh-kk-1)*2,[order,2].min].max,[order-(nh-kk)*2,[order,2].min].max], 0, "KE"-(kk+1)) %> )
-<% end %>
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    else
-<% end %>
-
-<%- if fuse_lu -%>
-#ifdef _OPENACC
-    ! The fluxes at the boundary levels are selected with merge() in the kernel for
-    ! the inner levels (see fluxZ_XYZ).
-    ! The values in the halo are read but not used.
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS-1, KE
-<%= f2h_assigns(scalars_j, mom_uvw_k, dens_uvw_k) %>
-       vel = <%= mom_uvw_k %> &
-           / <%= dens_uvw_k %>
-       vel = vel * <%=dir%>G(k,i,j)
-       flo = <%= flux_bnd("vel", order_lo(order, nh), 0) %>
-       fup = <%= flux_bnd("vel", order_up(order, nh), 0) %>
-       fin = <%= flux("vel", order, 0) %>
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(k,i,j) = merge( vel * RMAPF(i,j,<%=im%>) &
-                   * ( merge( fup, merge( flo, fin, k == KS ), k == KE-1 ) ), &
-                            0.0_RP, KS <= k .and. k <= KE-1 )
-    enddo
-    enddo
-    enddo
-#else
-<%- end -%>
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS<%=nh%>, KE<%=-nh-1%>
-<%= f2h_assigns(scalars_j, mom_uvw_k, dens_uvw_k) %>
-       vel = <%= mom_uvw_k %> &
-           / <%= dens_uvw_k %>
-       vel = vel * <%=dir%>G(k,i,j)
-       flux(k,i,j) = vel * RMAPF(i,j,<%=im%>) &
-                   * ( <%= flux("vel", order, 0) %> )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-<% bnd_uvw.each do |kk, mks, dks, mke, dke| %>
-<%= f2h_assigns(scalars_j, mks, dks) %>
-       vel = <%= mks %> &
-           / <%= dks %>
-       vel = vel * <%=dir%>G(KS<%=kk%>,i,j)
-       flux(KS<%=kk%>,i,j) = vel * RMAPF(i,j,<%=im%>) &
-                   * ( <%= flux("vel", [[order-(nh-kk)*2,[order,2].min].max,[order-(nh-kk-1)*2,[order,2].min].max], 0, "KS"+kk) %> )
-
-<%= f2h_assigns(scalars_j, mke, dke) %>
-       vel = <%= mke %> &
-           / <%= dke %>
-       vel = vel * <%=dir%>G(KE<%=-kk-1%>,i,j)
-       flux(KE<%=-kk-1%>,i,j) = vel * RMAPF(i,j,<%=im%>) &
-                   * ( <%= flux("vel", [[order-(nh-kk-1)*2,[order,2].min].max,[order-(nh-kk)*2,[order,2].min].max], 0, "KE"-(kk+1)) %> )
-<% end %>
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-<%- if fuse_lu -%>
-#endif
-<%- end -%>
-
-<% if i==1 && im==1 %>
-    end if
-<% end %>
-
-    !$acc end data
-
-    !$omp end parallel
-    return
-  end subroutine ATMOS_DYN_FVM_flux<%=dir%>_<%=uv%>Z_<%=@scheme%>
-<% end # J13 J23 loop %>
-<%
-  # F2H scalars of the part of J33G (zs: the weights CDZ*GSQRT, as in fluxZ) and of the metric parts
-  # (js: F2HW, as in fluxJ13 and fluxJ23), which have other names (prefix fjh)
-  zs = {}
-  js = {}
-  # velocities of the parts at the half level k; twod: without the part of J13G (and, for UYZ, at XYW as fluxZ_UYZ in 2-D)
-  zj_uvz_exprs = lambda do |k, twod|
-    dst = ( twod && i == 1 ) ? "XYW" : uv+"W"
-    e = {}
-    e[:mz] = interp("momz", "XYW", dst, k, "i", "j", zs)
-    e[:dz] = interp("DENS", "XYZ", dst, k, "i", "j", zs)
-    @f2h_prefix = "fjh"
-    e[:mx] = twod ? nil : interp("momx", "UYZ", dst, k, "i", "j", js)
-    e[:my] = interp("momy", "XVZ", dst, k, "i", "j", js)
-    e[:dj] = interp("DENS", "XYZ", dst, k, "i", "j", js)
-    @f2h_prefix = nil
-    e
-  end
-  zj_k = {}
-  [false, true].each do |twod|
-    (["k"] + (0...nh).map{|kk| ["KS"+kk, "KE"-(kk+1)]}.flatten).each do |k|
-      zj_k[[k, twod]] = zj_uvz_exprs.call(k, twod)
-    end
-  end
-  f2h_raw!(zs)
-  js.each_value { |info| info[:expr] = info[:expr].sub(/F2H\(([^,]+),[^)]*\)/) { "F2HW(#{$1},i,j)" } }
-  # velocities of the parts and the total velocity at the half level k
-  zj_uvz_vel = lambda do |k, twod, ind|
-    e = zj_k[[k, twod]]
-    s = []
-    a = f2h_assigns(zs, e[:mz], e[:dz])
-    s << a.lines.map(&:strip).join("\n") unless a.empty?
-    a = f2h_assigns(js, *[e[:mx], e[:my], e[:dj]].compact)
-    s << a.lines.map(&:strip).join("\n") unless a.empty?
-    s << "vz = #{vel_div(e[:mz], e[:dz], zs)}"
-    s << "vz = J33G * vz"
-    s << "dj = #{e[:dj]}"
-    unless twod
-      s << "vx = #{e[:mx]} &"
-      s << "   / dj"
-      s << "vx = vx * J13G(#{k},i,j)"
-      s << "vx = vx * MAPF(i,j,1)"
-    end
-    s << "vy = #{e[:my]} &"
-    s << "   / dj"
-    s << "vy = vy * J23G(#{k},i,j)"
-    s << "vy = vy * MAPF(i,j,2)"
-    s << ( twod ? "vt = vz + vy" : "vt = vz + vx + vy" ) if order.odd? # the face value of the central schemes does not depend on it
-    s.join("\n").gsub(/^/, ind).gsub(/^\s+$/, "")
-  end
-  # DEBUG checks of the points of momx and momy read for the velocities of the metric parts at the half levels ks
-  zj_uvz_mom_checks = lambda do |ks, twod, ind|
-    refs = []
-    ks.each do |k|
-      e = zj_k[[k, twod]]
-      [e[:mx], e[:my]].compact.each { |x| refs.concat( x.scan(/mom[xy]\([^()]*\)/) ) }
-    end
-    refs.uniq.map { |r| "#{ind}call CHECK( __LINE__, #{r} )" }.join("\n")
-  end
-  # fluxes of the parts at the half level k with the scheme ord
-  zj_uvz_level = lambda do |k, ord, twod, ind|
-    s = []
-    s << "fv = #{flux("vt", ord, 0, k)}"
-    s << "flux(#{k},i,j) = vz * fv #{num_diff(k)}".rstrip
-    s << "fluxJ13(#{k},i,j) = vx * fv" unless twod
-    s << "fluxJ23(#{k},i,j) = vy * fv"
-    zj_uvz_vel.call(k, twod, ind) + "\n" + s.join("\n").gsub(/^/, ind)
-  end
--%>
-  !-----------------------------------------------------------------------------
-  !> calculation of the vertical flux at <%=uv%>Z: the three parts with one face value
-  !!
-  !! The three parts of the vertical flux, those of ATMOS_DYN_FVM_fluxZ_<%=uv%>Z_<%=@scheme%> (flux),
-  !! ATMOS_DYN_FVM_fluxJ13_<%=uv%>Z_<%=@scheme%> (fluxJ13) and ATMOS_DYN_FVM_fluxJ23_<%=uv%>Z_<%=@scheme%> (fluxJ23), are computed
-<% if order.odd? -%>
-  !! with one face value, whose upwind side is taken by the sign of the total contravariant vertical velocity
-  !! J33G w + m_x J13G u + m_y J23G v, the sum of the velocities that multiply the face value in the three parts
-  !! (issue #3754): with GSQRT (the weights of J33G w) and F2HW (those of the metric parts) as passed to the separate routines.
-  !! Each part is the flux of the separate routine when its own velocity has the sign of the total one.
-<% else -%>
-  !! with one face value (issue #3754). With the central scheme the face value does not depend on the velocity,
-  !! so the parts are those of the separate routines, except for the rounding.
-<% end -%>
-  !! With TwoD, the part of J13G is not computed (fluxJ13 is not changed), and momx is not used<% if i == 1 %>;
-  !! the velocities are those of the separate routines in 2-D<% end %>.
-  subroutine ATMOS_DYN_FVM_fluxZJ_<%=uv%>Z_<%=@scheme%>( &
-       flux, fluxJ13, fluxJ23,   &
-       momz, momx, momy, val,    &
-       DENS, GSQRT, F2HW,        &
-       J33G, J13G, J23G, MAPF,   &
-       num_diff,                 &
-       CDZ, TwoD,                &
-       IIS, IIE, JJS, JJE        )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ13 (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ23 (KA,IA,JA)
-    real(RP), intent(in)  :: momz    (KA,IA,JA)
-    real(RP), intent(in)  :: momx    (KA,IA,JA)
-    real(RP), intent(in)  :: momy    (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1 (metric parts)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: MAPF    (   IA,JA,2) !< map factor
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vz, vx, vy ! velocities of the parts: J33G w, m_x J13G u, m_y J23G v
-<% if order.odd? -%>
-    real(RP) :: vt         ! total contravariant vertical velocity
-<% end -%>
-    real(RP) :: dj         ! density of the metric parts
-    real(RP) :: fv         ! face value
-<%- if fuse_lu -%>
-#ifdef _OPENACC
-    real(RP) :: flo, fup, fin
-#endif
-<%- end -%>
-<%= f2h_decls(zs) %>
-<%= f2h_decls(js) %>
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vz,vx,vy<%= order.odd? ? ",vt" : "" %>,dj,fv) &
-<%= f2h_privates(zs) %>
-<%= f2h_privates(js) %>
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,momz,momx,momy,val,DENS,GSQRT,F2HW,J33G,J13G,J23G,MAPF,num_diff) &
-    !$omp shared(flux,fluxJ13,fluxJ23,CDZ,TwoD)
-
-    !$acc data copy(flux, fluxJ13, fluxJ23) &
-    !$acc      copyin(momz, momx, momy, val, DENS, GSQRT, F2HW, J13G, J23G, MAPF, num_diff, CDZ)
-
-<% [ [false, "if ( .not. TwoD ) then"], [true, "else ! TwoD: without the part of J13G"] ].each do |twod, cond| -%>
-    <%= cond %>
-
-<%   if twod && i == 1 -%>
     !$omp do OMP_SCHEDULE_
     !$acc kernels async
     !$acc loop independent collapse(2) private(i)
@@ -1948,14 +1246,15 @@ contains
     do k = KS<%=nh%>, max( KE<%=-nh-1%>, KS<%=nh-1%> )
        i = IIS
 #ifdef DEBUG
-       call CHECK( __LINE__, momz(k,i,j) )
-<%= zj_uvz_mom_checks.call(["k"], twod, "       ") %>
+       call CHECK( __LINE__, mflx(k,i,j) )
 <% (nh+1).times do |k| -%>
        call CHECK( __LINE__, val(k<%=-k%>,i,j) )
        call CHECK( __LINE__, val(k<%=k+1%>,i,j) )
 <% end -%>
 #endif
-<%= zj_uvz_level.call("k", order, twod, "       ") %>
+       vel = <%= mm_z2d.call("k") %>
+       flux(k,i,j) = vel &
+                   * ( <%= flux("vel", order, 0) %> ) <%= num_diff_mf() %>
     enddo
     enddo
     !$acc end kernels
@@ -1969,47 +1268,63 @@ contains
     !$acc loop independent private(i)
     do j = JJS, JJE
        i = IIS
-<%   else -%>
-<%-    if fuse_lu -%>
+       flux(KS-1,i,j) = 0.0_RP
+<% nh.times do |kk|
+     ml = mm_z2d.call("KS"+kk);     fl = flux("vel", order_lo(order, nh, kk), 0, "KS"+kk)
+     mu = mm_z2d.call("KE"-(kk+1)); fu = flux("vel", order_up(order, nh, kk), 0, "KE"-(kk+1)) -%>
+<%= mf_level_checks.call([ml, fl], "       ") %>
+       vel = <%= ml %>
+       flux(KS<%=kk%>,i,j) = vel &
+                   * ( <%= fl %> ) <%= num_diff_mf("KS"+kk) %>
+<%= mf_level_checks.call([mu, fu], "       ") %>
+       vel = <%= mu %>
+       flux(KE<%=-kk-1%>,i,j) = vel &
+                   * ( <%= fu %> ) <%= num_diff_mf("KE"-(kk+1)) %>
+<% end -%>
+       flux(KE,i,j) = 0.0_RP
+    enddo
+    !$acc end kernels
+    !$omp end do nowait
+
+    else
+
+<% end -%>
+<%- if fuse_lu -%>
 #ifdef _OPENACC
     ! The fluxes at the boundary levels are selected with merge() in the kernel for
-    ! the inner levels (see fluxZ_XYZ).
+    ! the inner levels (see fluxMFZ_XYZ).
     ! The values in the halo are read but not used.
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KS-1, KE
-<%= zj_uvz_vel.call("k", twod, "       ") %>
-       flo = <%= flux_bnd("vt", order_lo(order, nh), 0) %>
-       fup = <%= flux_bnd("vt", order_up(order, nh), 0) %>
-       fin = <%= flux("vt", order, 0) %>
-       fv = merge( fup, merge( flo, fin, k == KS ), k == KE-1 )
-       flux(k,i,j) = merge( vz * fv <%= num_diff() %>, &
+       vel = <%= mm_z.call("k") %>
+       flo = <%= flux_bnd("vel", order_lo(order, nh), 0) %>
+       fup = <%= flux_bnd("vel", order_up(order, nh), 0) %>
+       fin = <%= flux("vel", order, 0) %>
+       flux(k,i,j) = merge( vel &
+                   * ( merge( fup, merge( flo, fin, k == KS ), k == KE-1 ) ) <%= num_diff_mf() %>, &
                             0.0_RP, KS <= k .and. k <= KE-1 )
-<%     unless twod -%>
-       fluxJ13(k,i,j) = merge( vx * fv, 0.0_RP, KS <= k .and. k <= KE-1 )
-<%     end -%>
-       fluxJ23(k,i,j) = merge( vy * fv, 0.0_RP, KS <= k .and. k <= KE-1 )
     enddo
     enddo
     enddo
 #else
-<%-    end -%>
+<%- end -%>
     !$omp do OMP_SCHEDULE_ collapse(2)
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE
     do i = IIS, IIE
     do k = KS<%=nh%>, max( KE<%=-nh-1%>, KS<%=nh-1%> )
 #ifdef DEBUG
-       call CHECK( __LINE__, momz(k,i,j) )
-       call CHECK( __LINE__, momz(k,i<%=i%>,j<%=j%>) )
-<%= zj_uvz_mom_checks.call(["k"], twod, "       ") %>
+<%= mf_checks.call([mm_z.call("k")], "       ") %>
 <% (nh+1).times do |k| -%>
        call CHECK( __LINE__, val(k<%=-k%>,i,j) )
        call CHECK( __LINE__, val(k<%=k+1%>,i,j) )
 <% end -%>
 #endif
-<%= zj_uvz_level.call("k", order, twod, "       ") %>
+       vel = <%= mm_z.call("k") %>
+       flux(k,i,j) = vel &
+                   * ( <%= flux("vel", order, 0) %> ) <%= num_diff_mf() %>
     enddo
     enddo
     enddo
@@ -2023,48 +1338,31 @@ contains
     !$acc loop independent collapse(2)
     do j = JJS, JJE
     do i = IIS, IIE
-<%   end -%>
-#ifdef DEBUG
-<% nh.times do |k| -%>
-       call CHECK( __LINE__, momz(KS<%=k%>,i,j) )
-       call CHECK( __LINE__, val(KS<%=k*2+1%>,i,j) )
-       call CHECK( __LINE__, val(KS<%=k*2%>,i,j) )
+       flux(KS-1,i,j) = 0.0_RP
+<% nh.times do |kk|
+     ml = mm_z.call("KS"+kk);     fl = flux("vel", order_lo(order, nh, kk), 0, "KS"+kk)
+     mu = mm_z.call("KE"-(kk+1)); fu = flux("vel", order_up(order, nh, kk), 0, "KE"-(kk+1)) -%>
+<%= mf_level_checks.call([ml, fl], "       ") %>
+       vel = <%= ml %>
+       flux(KS<%=kk%>,i,j) = vel &
+                   * ( <%= fl %> ) <%= num_diff_mf("KS"+kk) %>
+<%= mf_level_checks.call([mu, fu], "       ") %>
+       vel = <%= mu %>
+       flux(KE<%=-kk-1%>,i,j) = vel &
+                   * ( <%= fu %> ) <%= num_diff_mf("KE"-(kk+1)) %>
 <% end -%>
-<% if nh > 0 -%>
-<%= zj_uvz_mom_checks.call((0...nh).map{|kk| ["KS"+kk, "KE"-(kk+1)]}.flatten, twod, "       ") %>
-<% end -%>
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux   (KS-1,i,j) = 0.0_RP
-<%   unless twod -%>
-       fluxJ13(KS-1,i,j) = 0.0_RP
-<%   end -%>
-       fluxJ23(KS-1,i,j) = 0.0_RP
-<%   nh.times do |kk| -%>
-<%= zj_uvz_level.call("KS"+kk, order_lo(order, nh, kk), twod, "       ") %>
-<%= zj_uvz_level.call("KE"-(kk+1), order_up(order, nh, kk), twod, "       ") %>
-<%   end -%>
-       flux   (KE,i,j) = 0.0_RP
-<%   unless twod -%>
-       fluxJ13(KE,i,j) = 0.0_RP
-<%   end -%>
-       fluxJ23(KE,i,j) = 0.0_RP
-<%   if twod && i == 1 -%>
-    enddo
-<%   else -%>
+       flux(KE,i,j) = 0.0_RP
     enddo
     enddo
-<%   end -%>
     !$acc end kernels
     !$omp end do nowait
-<%-  if fuse_lu && !( twod && i == 1 ) -%>
+<%- if fuse_lu -%>
 #endif
-<%-  end -%>
+<%- end -%>
+<% if i==1 -%>
 
-<% end -%>
     end if
+<% end -%>
 
     !$acc end data
 
@@ -2074,29 +1372,63 @@ contains
 #endif
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxZJ_<%=uv%>Z_<%=@scheme%>
+  end subroutine ATMOS_DYN_FVM_fluxMFZ_<%=uv%>Z_<%=@scheme%>
 <% [
      ["X", 1, 0],
      ["Y", 0, 1]
    ].each do |dir, ii, jj|
+     io = ( uv=="UY" && dir=="X" ) ? 1 : 0
+     jo = ( uv=="XV" && dir=="Y" ) ? 1 : 0
+     dst = uv
+     if dir=="X"
+       dst = dst[0..0]=="X" ? "U"+dst[1..1] : "X"+dst[1..1]
+     else # dir=="Y"
+       dst = dst[1..1]=="Y" ? dst[0..0]+"V" : dst[0..0]+"Y"
+     end
+     src = dir=="X" ? "UYZ" : "XVZ"
+     mm = interp("mflx", src, dst+"Z")
+     mm2d = interp("mflx", src, "XVZ") # 2-D (UY, Y): the face at UVZ is that at XVZ
+     twod = ( i==1 && jj==1 )
+     if uv == "UY"
+       ndfac = dir=="X" ? "GSQRT(k,i,j,I_XYZ) * CDZ(k) * CDY(j)" : "GSQRT(k,i,j,I_UVZ) * CDZ(k) * FDX(i)"
+     else
+       ndfac = dir=="X" ? "GSQRT(k,i,j,I_UVZ) * CDZ(k) * FDY(j)" : "GSQRT(k,i,j,I_XYZ) * CDZ(k) * CDX(i)"
+     end
 %>
+
   !-----------------------------------------------------------------------------
-  !> calculation <%=dir%>-flux at <%=uv%>
-  subroutine ATMOS_DYN_FVM_flux<%=dir%>_<%=uv%>Z_<%=@scheme%>( &
+  !> <%= dir=="X" ? "x" : "y" %>-flux of MOM<%= uv=="UY" ? "X" : "Y" %> at <%=dst%>Z in the mass-flux form (issue #3869)
+  !!
+<% if io == 1 -%>
+  !! flux(k,i-1,j) is the flux through the face at XYZ (k,i,j), with mm = <%= mm %>,
+  !! for k = KS to KE, i = IIS to IIE+1, j = JJS to JJE (flux is written at i = IIS-1 to IIE).
+<% elsif jo == 1 -%>
+  !! flux(k,i,j-1) is the flux through the face at XYZ (k,i,j), with mm = <%= mm %>,
+  !! for k = KS to KE, i = IIS to IIE, j = JJS to JJE+1 (flux is written at j = JJS-1 to JJE).
+<% else -%>
+  !! flux(k,i,j) is the flux through the face at UVZ (k,i,j), with mm = <%= mm %>,
+  !! for k = KS to KE, <%= dir=="X" ? "i = IIS-1 to IIE, j = JJS to JJE" : "i = IIS to IIE, j = JJS-1 to JJE" %>.
+<% end -%>
+<% if twod -%>
+  !! With TwoD, mm = <%= mm2d %>.
+<% end -%>
+<% if dir == "X" -%>
+  !! Not to be called in 2-D (IA = 1).
+<% end -%>
+  !! num_diff(k,i,j) is added to the flux of the loop index (k,i,j); the factor of a num_diff of the
+  !! momentum form is <%= ndfac %>.
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMF<%=dir%>_<%=uv%>Z_<%=@scheme%>( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux <%= dir %> at <%= src %> [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at <%=uv%>Z [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
@@ -2105,51 +1437,36 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
-<% if uv=="UY" && dir=="X" %>
+<% if io == 1 -%>
     ! note that x-index is added by -1
-<%
-     io = 1
-   else
-     io = 0
-   end
-   if uv=="XV" && dir=="Y"
-%>
+<% end -%>
+<% if jo == 1 -%>
     ! note that y-index is added by -1
-<%
-     jo = 1
-   else
-     jo = 0
-   end
+<% end -%>
 
-   dst = uv
-   if dir=="X"
-     dst = dst[0..0]=="X" ? "U"+dst[1..1] : "X"+dst[1..1]
-   else # dir=="Y"
-     dst = dst[1..1]=="Y" ? dst[0..0]+"V" : dst[0..0]+"Y"
-   end
-%>
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
-<% if i==1 && jj==1 %>
+<% if twod -%>
     if ( TwoD ) then
 
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff,TwoD)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
     !$acc kernels async
+    !$acc loop independent collapse(2) private(i)
     do j = JJS<%=-jj+jo%>, JJE<%=jo%>
     do k = KS, KE
        i = IIS
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i  ,j) )
-<% (nh+1).times do |n| %>
+<%= mf_checks.call([mm2d], "       ") %>
+<% (nh+1).times do |n| -%>
        call CHECK( __LINE__, val(k,i<%=-n*ii-io%>,j<%=-n*jj-jo%>) )
        call CHECK( __LINE__, val(k,i<%=(n+1)*ii-io%>,j<%=(n+1)*jj-jo%>) )
-<% end %>
+<% end -%>
 #endif
-       vel = <%= interp("mom", dir=="X" ? "UYZ" : "XVZ", "XVZ") %> &
-           / <%= interp("DENS", "XYZ", "XVZ") %>
-       flux(k,i<%=-io%>,j<%=-jo%>) = GSQRT(k,i,j) * RMAPF(i,j,<%=ii*2+jj%>) * vel &
-                   * ( <%= flux("vel", order, ii+jj*2, "k", "i"-io, "j"-jo) %> ) <%= num_diff() %>
+       vel = <%= mm2d %>
+       flux(k,i<%=-io%>,j<%=-jo%>) = vel &
+                   * ( <%= flux("vel", order, ii+jj*2, "k", "i"-io, "j"-jo) %> ) <%= num_diff_mf() %>
     enddo
     enddo
     !$acc end kernels
@@ -2159,43 +1476,41 @@ contains
 
     else
 
-<% end %>
+<% end -%>
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
     !$acc parallel loop collapse(3) async
     do j = JJS<%=-jj+jo%>, JJE<%=jo%>
     do i = IIS<%=-ii+io%>, IIE<%=io%>
     do k = KS, KE
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i  ,j) )
-       call CHECK( __LINE__, mom(k,i<%=-i%>,j<%=-j%>) )
-<% (nh+1).times do |n| %>
+<%= mf_checks.call([mm], "       ") %>
+<% (nh+1).times do |n| -%>
        call CHECK( __LINE__, val(k,i<%=-n*ii-io%>,j<%=-n*jj-jo%>) )
        call CHECK( __LINE__, val(k,i<%=(n+1)*ii-io%>,j<%=(n+1)*jj-jo%>) )
-<% end %>
+<% end -%>
 #endif
-       vel = <%= interp("mom", dir=="X" ? "UYZ" : "XVZ", dst+"Z") %> &
-           / <%= interp("DENS", "XYZ", dst+"Z") %>
-       flux(k,i<%=-io%>,j<%=-jo%>) = GSQRT(k,i,j) * RMAPF(i,j,<%=ii*2+jj%>) * vel &
-                   * ( <%= flux("vel", order, ii+jj*2, "k", "i"-io, "j"-jo) %> ) <%= num_diff() %>
+       vel = <%= mm %>
+       flux(k,i<%=-io%>,j<%=-jo%>) = vel &
+                   * ( <%= flux("vel", order, ii+jj*2, "k", "i"-io, "j"-jo) %> ) <%= num_diff_mf() %>
     enddo
     enddo
     enddo
 #ifdef DEBUG
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
+<% if twod -%>
 
-<% if i==1 && jj==1 %>
     end if
-<% end %>
+<% end -%>
+
+    !$acc end data
 
     return
-  end subroutine ATMOS_DYN_FVM_flux<%=dir%>_<%=uv%>Z_<%=@scheme%>
-<% end %>
-<%# -- X Y loop ------- %>
-<% end %>
-<%# -- U V loop ------- %>
+  end subroutine ATMOS_DYN_FVM_fluxMF<%=dir%>_<%=uv%>Z_<%=@scheme%>
+<% end # X Y loop -%>
+<% end # UY XV loop -%>
 
   !-----------------------------------------------------------------------------
   !> weights of the face values at the full levels KS and KE in the vertical fluxes of rho*w
@@ -2220,55 +1535,14 @@ contains
     return
   end subroutine bnd_face_weights
 
-  !-----------------------------------------------------------------------------
-  !> weights of the velocities of the metric parts of the vertical fluxes of rho*w at the full levels KS and KE
-  !!
-  !! a(KS) - 0.5 * a_b = cl(1) * a(KS) + cl(2) * a(KS+1) + cl(3) * a(KS+2), where a_b, the value at the
-  !! boundary face KS-1/2, is extrapolated quadratically (Lagrange) from the full levels KS, KS+1 and KS+2.
-  !! The same at the top with cu and the levels KE, KE-1, KE-2 and the face KE+1/2.
-  !! For a uniform grid, cl = cu = ( 1, 10, -3 ) / 16.
-  !! The extrapolation is quadratic, not linear, so that the error of the total velocity at KS is that of the
-  !! velocity at KS+1 of the inner scheme, ( mom(KS) + mom(KS+1) ) / 2, up to the third order: the leading
-  !! errors of the fluxes at KS and KS+1 then cancel in the tendency of mom(KS), which converges at the second order.
-  subroutine bnd_extrap_weights( &
-       CDZ,    &
-       cl, cu  )
-    implicit none
-    real(RP), intent(in)  :: CDZ(KA)
-    real(RP), intent(out) :: cl(3), cu(3)
-
-    real(RP) :: d0, d1, d2
-
-    if ( KE - KS >= 2 ) then
-       ! positions relative to CZ(KS): the face KS-1/2, and the full levels KS+1 and KS+2
-       d0 = - 0.5_RP * CDZ(KS)
-       d1 = 0.5_RP * ( CDZ(KS) + CDZ(KS+1) )
-       d2 = d1 + 0.5_RP * ( CDZ(KS+1) + CDZ(KS+2) )
-       cl(1) = 1.0_RP - 0.5_RP * ( d0 - d1 ) * ( d0 - d2 ) / ( d1 * d2 )
-       cl(2) =        - 0.5_RP * d0 * ( d0 - d2 ) / ( d1 * ( d1 - d2 ) )
-       cl(3) =        - 0.5_RP * d0 * ( d0 - d1 ) / ( d2 * ( d2 - d1 ) )
-       ! positions relative to CZ(KE): the face KE+1/2, and the full levels KE-1 and KE-2
-       d0 = 0.5_RP * CDZ(KE)
-       d1 = - 0.5_RP * ( CDZ(KE) + CDZ(KE-1) )
-       d2 = d1 - 0.5_RP * ( CDZ(KE-1) + CDZ(KE-2) )
-       cu(1) = 1.0_RP - 0.5_RP * ( d0 - d1 ) * ( d0 - d2 ) / ( d1 * d2 )
-       cu(2) =        - 0.5_RP * d0 * ( d0 - d2 ) / ( d1 * ( d1 - d2 ) )
-       cu(3) =        - 0.5_RP * d0 * ( d0 - d1 ) / ( d2 * ( d2 - d1 ) )
-    else
-       cl(:) = 0.0_RP
-       cu(:) = 0.0_RP
-    end if
-
-    return
-  end subroutine bnd_extrap_weights
-
 <% if @scheme == "ud3Koren1993" %>
   !-----------------------------------------------------------------------------
   !> phi(r) * (v2-v3) of Koren (1993), where r = 2 (v1-v2) / (v2-v3)
   !> phi(r) = max(0, min(r, (1+r)/3, 2)) is multiplied by v2-v3 before it is evaluated,
   !> so that no division is needed. With a division, which calls the slow path of
   !> the IEEE division, the kernels use more registers and are slower
-  !> (fluxX_XYZ: 50 -> 40 registers, 628 -> 397 ms per 2700 calls on GB200).
+  !> (measured on GB200 with the scalar flux fluxX_XYZ, since removed: 50 -> 40 registers, 628 -> 397 ms per
+  !> 2700 calls).
   function phi_dv(v1, v2, v3)
     !$acc routine seq
     implicit none
