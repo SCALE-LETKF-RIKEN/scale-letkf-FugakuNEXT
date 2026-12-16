@@ -37,6 +37,7 @@ module scale_atmos_dyn_tinteg_tracer_euler
   !++ Public procedure
   !
   public :: ATMOS_DYN_Tinteg_tracer_euler_setup
+  public :: ATMOS_DYN_Tinteg_tracer_euler_finalize
   public :: ATMOS_DYN_Tinteg_tracer_euler
 
   !-----------------------------------------------------------------------------
@@ -51,6 +52,7 @@ module scale_atmos_dyn_tinteg_tracer_euler
   !
   !++ Private parameters & variables
   !
+  real(RP), allocatable :: QTRC_in(:,:,:) ! copy of the input, not to pass QTRC as both the output and an input
   !-----------------------------------------------------------------------------
 contains
 
@@ -72,24 +74,38 @@ contains
        call PRC_abort
     end if
 
+    allocate( QTRC_in(KA,IA,JA) )
+    !$acc enter data create(QTRC_in)
+
     return
   end subroutine ATMOS_DYN_Tinteg_tracer_euler_setup
 
   !-----------------------------------------------------------------------------
+  !> finalize
+  subroutine ATMOS_DYN_Tinteg_tracer_euler_finalize
+
+    !$acc exit data delete(QTRC_in)
+    deallocate( QTRC_in )
+
+    return
+  end subroutine ATMOS_DYN_Tinteg_tracer_euler_finalize
+
+  !-----------------------------------------------------------------------------
   !> EULER
   subroutine ATMOS_DYN_tinteg_tracer_euler( &
-       QTRC, & ! (out)
+       QTRC, & ! (inout)
        qflx, & ! (out)
        QTRC0, RHOQ_t, &! (in)
+       D0, D, & ! (in)
        DENS0, DENS, & ! (in)
        mflx_hi, num_diff, & ! (in)
-       GSQRT, MAPF, & ! (in)
-       CDZ, RCDZ, RCDX, RCDY, & ! (in)
+       CDZ, & ! (in)
        BND_W, BND_E, BND_S, BND_N, & ! (in)
        TwoD, & ! (in)
        dtl, & ! (in)
        FLAG_FCT_TRACER, & ! (in)
-       FLAG_FCT_ALONG_STREAM ) ! (in)
+       FLAG_FCT_ALONG_STREAM, & ! (in)
+       FLAG_NUM_DIFF ) ! (in)
     use scale_comm_cartesC, only: &
        COMM_vars8, &
        COMM_wait
@@ -97,19 +113,16 @@ contains
        ATMOS_DYN_tstep_tracer
     implicit none
     real(RP), intent(inout) :: QTRC    (KA,IA,JA)
-    real(RP), intent(out)   :: qflx    (KA,IA,JA,3)
+    real(RP), intent(out)   :: qflx    (KA,IA,JA,3) ! [kg/s]
     real(RP), intent(in)    :: QTRC0   (KA,IA,JA)
     real(RP), intent(in)    :: RHOQ_t  (KA,IA,JA)
+    real(RP), intent(in)    :: D0      (KA,IA,JA)   ! [kg]
+    real(RP), intent(in)    :: D       (KA,IA,JA)   ! [kg]
     real(RP), intent(in)    :: DENS0   (KA,IA,JA)
     real(RP), intent(in)    :: DENS    (KA,IA,JA)
-    real(RP), intent(in)    :: mflx_hi (KA,IA,JA,3)
-    real(RP), intent(in)    :: num_diff(KA,IA,JA,3)
-    real(RP), intent(in)    :: GSQRT   (KA,IA,JA,I_XYZ_MAX)
-    real(RP), intent(in)    :: MAPF    (IA,JA)
+    real(RP), intent(in)    :: mflx_hi (KA,IA,JA,3) ! [kg/s]
+    real(RP), intent(in)    :: num_diff(KA,IA,JA,3) ! [kg/s]
     real(RP), intent(in)    :: CDZ(KA)
-    real(RP), intent(in)    :: RCDZ(KA)
-    real(RP), intent(in)    :: RCDX(IA)
-    real(RP), intent(in)    :: RCDY(JA)
     logical,  intent(in)    :: BND_W
     logical,  intent(in)    :: BND_E
     logical,  intent(in)    :: BND_S
@@ -118,22 +131,37 @@ contains
     real(RP), intent(in)    :: dtl
     logical,  intent(in)    :: FLAG_FCT_TRACER
     logical,  intent(in)    :: FLAG_FCT_ALONG_STREAM
+    logical,  intent(in)    :: FLAG_NUM_DIFF ! add the numerical diffusion num_diff to the fluxes (.false.: num_diff is not read)
+
+    !---------------------------------------------------------------------------
+
+    !$acc data copy(QTRC), copyout(qflx) &
+    !$acc      copyin(QTRC0, RHOQ_t, D0, D, DENS0, DENS, mflx_hi, num_diff, CDZ)
+
+    !$omp parallel workshare
+    !$acc kernels
+!OCL XFILL
+    QTRC_in(:,:,:) = QTRC(:,:,:)
+    !$acc end kernels
+    !$omp end parallel workshare
 
     !------------------------------------------------------------------------
     ! Start RK
     !------------------------------------------------------------------------
 
     call ATMOS_DYN_tstep_tracer( &
-         QTRC, & ! (out)
+         QTRC, & ! (inout)
          qflx, & ! (out)
-         QTRC, QTRC0, RHOQ_t, &! (in)
+         QTRC_in, QTRC0, RHOQ_t, &! (in)
+         D0, D, & ! (in)
          DENS0, DENS, & ! (in)
          mflx_hi, num_diff, & ! (in)
-         GSQRT, MAPF, & ! (in)
-         CDZ, RCDZ, RCDX, RCDY, & ! (in)
+         CDZ, & ! (in)
          TwoD, & ! (in)
          dtl, & ! (in)
-         FLAG_FCT_TRACER, FLAG_FCT_ALONG_STREAM ) ! (in)
+         FLAG_FCT_TRACER, FLAG_FCT_ALONG_STREAM, FLAG_NUM_DIFF ) ! (in)
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_tinteg_tracer_euler

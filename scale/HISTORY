@@ -1,5 +1,34 @@
 = Release History
 
+== 2026-12-15 (SCALE-LETKF local changes)
+* Overview:
+  * Synchronized the FVM dynamical cores with the upstream develop e8ee5971d (FVM-HEVE, FVM-HEVI, FVM-HIVI, the time integrators, the fluxes, the FCT, the numerical filter and the nudging in the large step) [results change]. The discontinuous Galerkin dynamical core is not included.
+* New functions:
+  * Added the dynamical core FVM-HEVI-SplitExplicit, RK2 of ATMOS_DYN_TINTEG_LARGE_TYPE and EULER of ATMOS_DYN_TINTEG_SHORT_TYPE (#2981, #3022, #3986)
+  * Re-enabled FVM-HIVI with an exact Schur-complement solver, map factors, non-periodic lateral boundaries and OpenACC (#3389, #3497, #3904)
+  * Added IMPLICIT_SCHEME = "CENTERED" to PARAM_ATMOS_DYN_TSTEP_FVM_HEVI (#4088)
+* Specification changes:
+  * Changed the default of FVM-HEVI to IMPLICIT_SCHEME = "CENTERED" with IMPLICIT_OFFCENTER = 0.1 [results change]; "BACKWARD" is the former scheme (#4111, #4173)
+  * Changed the FVM dynamical cores to advect the momenta by the mass fluxes, in variables integrated over the cell volume [results change] (#3869, #3905)
+  * Changed the metric terms of the vertical fluxes over topography [results change] (#3514)
+  * Unified the divergence damping, scaled by the physical grid spacing and independent of ATMOS_DYN_TINTEG_SHORT_TYPE [results change] (#3141, #3999)
+  * Made the Rayleigh damping of w use the momentum of each stage of the short step [results change] (#4112)
+  * Changed the numerical diffusion of the tracers to use the map factors [results change] (#3869, #3937)
+  * ATMOS_DYN_FLAG_FCT_MOMENTUM and ATMOS_DYN_FLAG_FCT_T stop at the setup with ATMOS_DYN_TYPE other than FVM-HEVE and with RK7s6o and RK11s8o (#3329, #3544, #3869); a negative ATMOS_DYN_DIVDMP_COEF stops too (#4023)
+  * SPNUDGE_UV, SPNUDGE_PT and SPNUDGE_QV stop at the setup without the reference of ATMOS_BOUNDARY
+  * Warned when the short time step exceeds the estimated acoustic stability limit (#3983), and for the limits of the divergence damping and the numerical filter (#4018, #4023)
+  * Added COMM_NSEND_POSTED_MAX and COMM_USE_PROGRESS to PARAM_COMM_CARTESC (#3625, #3664); COMM_vars8_init without the array is replaced by COMM_vars8_unbound_init (#3632)
+  * Renamed RK3 of ATMOS_DYN_TINTEG_LARGE_TYPE to RK3WS2002 (the same scheme); the old name stops at the setup (#4422)
+  * Changed the default of ATMOS_DYN_TINTEG_TRACER_TYPE to EULER for HEVI-SplitExplicit with the large RK3WS2002 [results change] (#4420)
+* Bug fixes:
+  * Fixed the tracer transport with ATMOS_DYN_FLAG_TRACER_SPLIT_TEND and the large RK2 or RK3WS2002, which discarded the tracers of the previous stage [results change] (#4420)
+  * Fixed the FCT of FVM-HEVE, FVM-HEVI on stretched vertical grids and at the seams of blocks, the numerical filter with small KMAX, and the pressure change by the tracer tendencies of the physics during the large step [results change] (#3328, #3330, #3427, #3536, #3871, #3889, #4019, #4048, #4111)
+  * Fixed the halos of the map factors and of the grid spacings at the periodic boundaries, and the host and device copies of the metrics and the areas (#3497, #3556, #4252)
+  * Fixed the tridiagonal solvers with one row and the wait for cuSPARSE (#3611, #3871, #3973)
+  * Made the horizontal mean of STATISTICS independent of the process decomposition [results change] (#3626)
+* Notes:
+  * ATMOS_BOUNDARY_DENS_COLUMN (#3725), the relaxation time per variable (#3721) and the revision of ATMOS_BOUNDARY_DENS_ADJUST (#3565, #3711, #3727) of the upstream boundary driver are not included.
+
 == 2026-11-27 (SCALE-LETKF local changes)
 * Bug fixes:
   * Port the fused vertical momentum fluxes and their total-velocity upwind selection from e016ebc73 [results change] (#3754).

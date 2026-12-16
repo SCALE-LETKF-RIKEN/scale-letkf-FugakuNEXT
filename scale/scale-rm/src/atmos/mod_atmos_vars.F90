@@ -467,8 +467,7 @@ contains
   !> Setup
   subroutine ATMOS_vars_setup
     use scale_comm_cartesC, only: &
-       COMM_vars8_init, &
-       COMM_vars_group_init
+       COMM_vars8_unbound_init
     use scale_const, only: &
        UNDEF => CONST_UNDEF
     use scale_prc, only: &
@@ -547,11 +546,7 @@ contains
     ! the exchanges of ATMOS_vars_fillhalo are posted consecutively: a group of IDs that are not
     ! bound to the arrays (the prognostic variables are registered by the dynamics for its own groups)
     allocate( I_COMM_fillhalo(5+QA) )
-    do iv = 1, 5+QA
-       I_COMM_fillhalo(iv) = iv
-       call COMM_vars8_init( 'ATMOS_vars_fillhalo', I_COMM_fillhalo(iv) )
-    end do
-    call COMM_vars_group_init( 'ATMOS_vars_fillhalo', I_COMM_fillhalo(:) )
+    call COMM_vars8_unbound_init( 'ATMOS_vars_fillhalo', 5+QA, I_COMM_fillhalo(:) )
 
     if ( ATMOS_USE_AVERAGE ) then
        allocate( DENS_avw(KA,IA,JA)    )

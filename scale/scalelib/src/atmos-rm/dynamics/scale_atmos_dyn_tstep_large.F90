@@ -2,7 +2,7 @@
 !> module Atmosphere / Dynamical scheme
 !!
 !! @par Description
-!!          Dynamical scheme selecter for dynamical large time step
+!!          Dynamical scheme selector for dynamical large time step
 !!
 !! @author Team SCALE
 !!
@@ -35,7 +35,7 @@ module scale_atmos_dyn_tstep_large
           DENS, MOMZ, MOMX, MOMY, RHOT, QTRC, PROG,             &
           DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av, &
           num_diff, num_diff_q,                                 &
-          QTRC0,                                                &
+          DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, QTRC0,             &
           DENS_tp, MOMZ_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOQ_tp, &
           CORIOLI,                                              &
           CDZ, CDX, CDY, FDZ, FDX, FDY,                         &
@@ -59,7 +59,7 @@ module scale_atmos_dyn_tstep_large
           FLAG_FCT_ALONG_STREAM,                                &
           USE_AVERAGE,                                          &
           I_QV,                                                 &
-          DTL, DTS, Llast                                       )
+          DTL, DTS, DTL_FULL, Lfirst, Llast                     )
        use scale_precision
        use scale_atmos_grid_cartesC_index
        use scale_index
@@ -82,6 +82,11 @@ module scale_atmos_dyn_tstep_large
        real(RP), intent(inout) :: num_diff(KA,IA,JA,5,3)
        real(RP), intent(inout) :: num_diff_q(KA,IA,JA,3)
 
+       real(RP), intent(in)    :: DENS0(KA,IA,JA)
+       real(RP), intent(in)    :: MOMZ0(KA,IA,JA)
+       real(RP), intent(in)    :: MOMX0(KA,IA,JA)
+       real(RP), intent(in)    :: MOMY0(KA,IA,JA)
+       real(RP), intent(in)    :: RHOT0(KA,IA,JA)
        real(RP), intent(in)    :: QTRC0(KA,IA,JA,QA)
 
        real(RP), intent(in)    :: DENS_tp(KA,IA,JA)
@@ -168,9 +173,11 @@ module scale_atmos_dyn_tstep_large
 
        integer,  intent(in)    :: I_QV
 
-       real(DP), intent(in)    :: DTL
+       real(DP), intent(in)    :: DTL      ! time increment of the stage of the large integrator
        real(DP), intent(in)    :: DTS
+       real(DP), intent(in)    :: DTL_FULL ! large time step (the whole step of the large integrator)
 
+       logical , intent(in)    :: Lfirst
        logical , intent(in)    :: Llast
      end subroutine large
 

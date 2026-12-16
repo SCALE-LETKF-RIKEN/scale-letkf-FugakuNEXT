@@ -85,7 +85,7 @@ contains
     allocate( QTRC_RK2(KA,IA,JA) )
     QTRC_RK1(:,:,:) = UNDEF
     QTRC_RK2(:,:,:) = UNDEF
-    !$acc enter data create(QTRC_RK1, QTRC_RK2)
+    !$acc enter data copyin(QTRC_RK1, QTRC_RK2)
 
     I_COMM_RK1 = 1
     call COMM_vars8_init( 'QTRC_RK1', QTRC_RK1, I_COMM_RK1 )
@@ -110,18 +110,19 @@ contains
   !-----------------------------------------------------------------------------
   !> RK3
   subroutine ATMOS_DYN_tinteg_tracer_rk3( &
-       QTRC, & ! (out)
+       QTRC, & ! (inout)
        qflx, & ! (out)
        QTRC0, RHOQ_t, &! (in)
+       D0, D, & ! (in)
        DENS0, DENS, & ! (in)
        mflx_hi, num_diff, & ! (in)
-       GSQRT, MAPF, & ! (in)
-       CDZ, RCDZ, RCDX, RCDY, & ! (in)
+       CDZ, & ! (in)
        BND_W, BND_E, BND_S, BND_N, & ! (in)
        TwoD, & ! (in)
        dtl, & ! (in)
        FLAG_FCT_TRACER, & ! (in)
-       FLAG_FCT_ALONG_STREAM ) ! (in)
+       FLAG_FCT_ALONG_STREAM, & ! (in)
+       FLAG_NUM_DIFF ) ! (in)
     use scale_comm_cartesC, only: &
        COMM_vars8, &
        COMM_wait
@@ -131,19 +132,16 @@ contains
        ATMOS_DYN_Copy_Boundary_tracer
     implicit none
     real(RP), intent(inout) :: QTRC    (KA,IA,JA)
-    real(RP), intent(out)   :: qflx    (KA,IA,JA,3)
+    real(RP), intent(out)   :: qflx    (KA,IA,JA,3) ! [kg/s]
     real(RP), intent(in)    :: QTRC0   (KA,IA,JA)
     real(RP), intent(in)    :: RHOQ_t  (KA,IA,JA)
+    real(RP), intent(in)    :: D0      (KA,IA,JA)   ! [kg]; inner cells
+    real(RP), intent(in)    :: D       (KA,IA,JA)   ! [kg]; inner cells
     real(RP), intent(in)    :: DENS0   (KA,IA,JA)
     real(RP), intent(in)    :: DENS    (KA,IA,JA)
-    real(RP), intent(in)    :: mflx_hi (KA,IA,JA,3)
-    real(RP), intent(in)    :: num_diff(KA,IA,JA,3)
-    real(RP), intent(in)    :: GSQRT   (KA,IA,JA,I_XYZ_MAX)
-    real(RP), intent(in)    :: MAPF    (IA,JA)
+    real(RP), intent(in)    :: mflx_hi (KA,IA,JA,3) ! [kg/s]
+    real(RP), intent(in)    :: num_diff(KA,IA,JA,3) ! [kg/s]
     real(RP), intent(in)    :: CDZ(KA)
-    real(RP), intent(in)    :: RCDZ(KA)
-    real(RP), intent(in)    :: RCDX(IA)
-    real(RP), intent(in)    :: RCDY(JA)
     logical,  intent(in)    :: BND_W
     logical,  intent(in)    :: BND_E
     logical,  intent(in)    :: BND_S
@@ -152,25 +150,25 @@ contains
     real(RP), intent(in)    :: dtl
     logical,  intent(in)    :: FLAG_FCT_TRACER
     logical,  intent(in)    :: FLAG_FCT_ALONG_STREAM
+    logical,  intent(in)    :: FLAG_NUM_DIFF ! add the numerical diffusion num_diff to the fluxes (.false.: num_diff is not read)
 
-    real(RP) :: DENS_RK(KA,IA,JA)
+    real(RP) :: D_RK(KA,IA,JA) ! masses of the cells of the intermediate stages [kg]
     real(RP) :: dtrk
     integer :: k, i, j
 
     !$acc data copy(QTRC), copyout(qflx) &
-    !$acc      copyin(QTRC0, RHOQ_t, DENS0, DENS, mflx_hi, num_diff, &
-    !$acc             GSQRT, MAPF, CDZ, RCDZ, RCDX, RCDY) &
-    !$acc      create(DENS_RK)
+    !$acc      copyin(QTRC0, RHOQ_t, D0, D, DENS0, DENS, mflx_hi, num_diff, CDZ) &
+    !$acc      create(D_RK)
     !------------------------------------------------------------------------
     ! Start RK
     !------------------------------------------------------------------------
 
     !$acc kernels async
-    do j = JS-1, JE+1
-    do i = max(IS-1,1), min(IE+1,IA)
+    do j = JS, JE
+    do i = IS, IE
     do k = KS, KE
-       DENS_RK(k,i,j) = DENS0(k,i,j) &
-                      + ( DENS(k,i,j) - DENS0(k,i,j) ) / 3.0_RP
+       D_RK(k,i,j) = D0(k,i,j) &
+                   + ( D(k,i,j) - D0(k,i,j) ) * ( 1.0_RP / 3.0_RP )
     end do
     end do
     end do
@@ -178,15 +176,15 @@ contains
 
     dtrk = DTL / 3.0_RP
     call ATMOS_DYN_tstep_tracer( &
-         QTRC_RK1, & ! (out)
+         QTRC_RK1, & ! (inout)
          qflx, & ! (out)
          QTRC, QTRC0, RHOQ_t, &! (in)
-         DENS0, DENS_RK, & ! (in)
+         D0, D_RK, & ! (in)
+         DENS0, DENS, & ! (in) not read (no FCT)
          mflx_hi, num_diff, & ! (in)
-         GSQRT, MAPF, & ! (in)
-         CDZ, RCDZ, RCDX, RCDY, & ! (in)
+         CDZ, & ! (in)
          TwoD, dtrk, & ! (in)
-         .false., FLAG_FCT_ALONG_STREAM ) ! (in)
+         .false., FLAG_FCT_ALONG_STREAM, FLAG_NUM_DIFF ) ! (in)
 
     call ATMOS_DYN_Copy_boundary_tracer( QTRC_RK1,                   & ! [INOUT]
                                          QTRC0,                      & ! [IN]
@@ -198,11 +196,11 @@ contains
 
 
     !$acc kernels async
-    do j = JS-1, JE+1
-    do i = max(IS-1,1), min(IE+1,IA)
+    do j = JS, JE
+    do i = IS, IE
     do k = KS, KE
-       DENS_RK(k,i,j) = DENS0(k,i,j) &
-                      + ( DENS(k,i,j) - DENS0(k,i,j) ) * 0.5_RP
+       D_RK(k,i,j) = D0(k,i,j) &
+                   + ( D(k,i,j) - D0(k,i,j) ) * 0.5_RP
     end do
     end do
     end do
@@ -210,15 +208,15 @@ contains
 
     dtrk = DTL / 2.0_RP
     call ATMOS_DYN_tstep_tracer( &
-         QTRC_RK2, & ! (out)
+         QTRC_RK2, & ! (inout)
          qflx, & ! (out)
          QTRC_RK1, QTRC0, RHOQ_t, &! (in)
-         DENS0, DENS_RK, & ! (in)
+         D0, D_RK, & ! (in)
+         DENS0, DENS, & ! (in) not read (no FCT)
          mflx_hi, num_diff, & ! (in)
-         GSQRT, MAPF, & ! (in)
-         CDZ, RCDZ, RCDX, RCDY, & ! (in)
+         CDZ, & ! (in)
          TwoD, dtrk, & ! (in)
-         .false., FLAG_FCT_ALONG_STREAM ) ! (in)
+         .false., FLAG_FCT_ALONG_STREAM, FLAG_NUM_DIFF ) ! (in)
 
     call ATMOS_DYN_Copy_boundary_tracer( QTRC_RK2,                   & ! [INOUT]
                                          QTRC0,                      & ! [IN]
@@ -231,16 +229,16 @@ contains
 
     dtrk = DTL
     call ATMOS_DYN_tstep_tracer( &
-         QTRC, & ! (out)
+         QTRC, & ! (inout)
          qflx, & ! (out)
          QTRC_RK2, QTRC0, RHOQ_t, &! (in)
+         D0, D, & ! (in)
          DENS0, DENS, & ! (in)
          mflx_hi, num_diff, & ! (in)
-         GSQRT, MAPF, & ! (in)
-         CDZ, RCDZ, RCDX, RCDY, & ! (in)
+         CDZ, & ! (in)
          TwoD, & ! (in)
          dtrk, & ! (in)
-         FLAG_FCT_TRACER, FLAG_FCT_ALONG_STREAM ) ! (in)
+         FLAG_FCT_TRACER, FLAG_FCT_ALONG_STREAM, FLAG_NUM_DIFF ) ! (in)
 
     !$acc wait
     !$acc end data

@@ -69,64 +69,76 @@ contains
     return
   end subroutine ATMOS_DYN_Tstep_tracer_fvm_heve_setup
 
+  !-----------------------------------------------------------------------------
+  !> The tracer step in the new variables of the large step (issue #3869): the mass fluxes, the fluxes of the
+  !! tracer and of its numerical diffusion are integrated over the faces [kg/s] and the masses of the cells
+  !! [kg], so that the update has no metric
+  !!   QTRCo = ( QTRC0 D0 + dtl ( - div( qflx_hi ) + RHOQ_t VOL_XYZ ) ) / D
+  !! (div: the differences of the fluxes of the faces of the cell). The FCT limits the changes in the units of
+  !! the present form, through the arguments of scale_atmos_dyn_fvm_metric_massflux (FCT_RD, FCT_MAPF and VOL_XYZ
+  !! as GSQRT) and the densities of the model DENS0 and DENS.
   subroutine ATMOS_DYN_Tstep_tracer_fvm_heve( &
-       QTRCo, & ! (out)
+       QTRCo, & ! (inout)
        qflx_hi,  & ! (out)
        QTRC, QTRC0, RHOQ_t, &! (in)
+       D0, D, & ! (in)
        DENS0, DENS, & ! (in)
        mflx_hi, num_diff, & ! (in)
-       GSQRT, MAPF, & ! (in)
-       CDZ, RCDZ, RCDX, RCDY, & ! (in)
+       CDZ, & ! (in)
        TwoD, & ! (in)
        dtl, & ! (in)
        FLAG_FCT_TRACER, & ! (in)
-       FLAG_FCT_ALONG_STREAM ) ! (in)
+       FLAG_FCT_ALONG_STREAM, & ! (in)
+       FLAG_NUM_DIFF ) ! (in)
     use scale_atmos_dyn_fvm_fct, only: &
        ATMOS_DYN_FVM_fct
     use scale_atmos_dyn_fvm_flux, only: &
-       ATMOS_DYN_FVM_fluxZ_XYZ_tracer, &
-       ATMOS_DYN_FVM_fluxX_XYZ_tracer, &
-       ATMOS_DYN_FVM_fluxY_XYZ_tracer
+       ATMOS_DYN_FVM_fluxMFZ_XYZ_tracer, &
+       ATMOS_DYN_FVM_fluxMFX_XYZ_tracer, &
+       ATMOS_DYN_FVM_fluxMFY_XYZ_tracer
     use scale_atmos_dyn_fvm_flux_ud1, only: &
-       ATMOS_DYN_FVM_fluxZ_XYZ_ud1, &
-       ATMOS_DYN_FVM_fluxX_XYZ_ud1, &
-       ATMOS_DYN_FVM_fluxY_XYZ_ud1
+       ATMOS_DYN_FVM_fluxMFZ_XYZ_ud1, &
+       ATMOS_DYN_FVM_fluxMFX_XYZ_ud1, &
+       ATMOS_DYN_FVM_fluxMFY_XYZ_ud1
+    use scale_atmos_dyn_fvm_metric_massflux, only: &
+       VOL_XYZ,  &
+       FCT_RD,   &
+       FCT_MAPF
     implicit none
-    real(RP), intent(inout) :: QTRCo   (KA,IA,JA) ! could be identical to QTRC0
-    real(RP), intent(out) :: qflx_hi (KA,IA,JA,3) ! rho * vel(x,y,z) * phi @ (u,v,w)-face high order
+    real(RP), intent(inout) :: QTRCo   (KA,IA,JA) ! must not be the same array as any input
+    real(RP), intent(out) :: qflx_hi (KA,IA,JA,3) ! q times the mass flux @ (u,v,w)-face, high order, integrated over the face [kg/s]
     real(RP), intent(in)  :: QTRC    (KA,IA,JA)
     real(RP), intent(in)  :: QTRC0   (KA,IA,JA)
     real(RP), intent(in)  :: RHOQ_t  (KA,IA,JA)
-    real(RP), intent(in)  :: DENS0   (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: mflx_hi (KA,IA,JA,3)
-    real(RP), intent(in)  :: num_diff(KA,IA,JA,3)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA,I_XYZ_MAX)
-    real(RP), intent(in)  :: MAPF    (IA,JA,2)
+    real(RP), intent(in)  :: D0      (KA,IA,JA) ! mass of the cell at the beginning of the step (VOL_XYZ DENS0) [kg]; inner cells
+    real(RP), intent(in)  :: D       (KA,IA,JA) ! mass of the cell at the end of the (sub)step [kg]; inner cells
+    real(RP), intent(in)  :: DENS0   (KA,IA,JA) ! densities [kg/m3] of the same two times, read only with FLAG_FCT_TRACER
+    real(RP), intent(in)  :: DENS    (KA,IA,JA) ! (with their halos)
+    real(RP), intent(in)  :: mflx_hi (KA,IA,JA,3) ! mass flux integrated over the face [kg/s]
+    real(RP), intent(in)  :: num_diff(KA,IA,JA,3) ! flux of the numerical diffusion integrated over the face [kg/s]
     real(RP), intent(in)  :: CDZ(KA)
-    real(RP), intent(in)  :: RCDZ(KA)
-    real(RP), intent(in)  :: RCDX(IA)
-    real(RP), intent(in)  :: RCDY(JA)
     logical,  intent(in)  :: TwoD
     real(RP), intent(in)  :: dtl
     logical,  intent(in)  :: FLAG_FCT_TRACER
     logical,  intent(in)  :: FLAG_FCT_ALONG_STREAM
-
+    logical,  intent(in)  :: FLAG_NUM_DIFF ! add the numerical diffusion num_diff to the fluxes (.false.: num_diff is not read)
 
     ! For tracer advection
-    real(RP) :: qflx_lo  (KA,IA,JA,3)  ! rho * vel(x,y,z) * phi,  monotone flux
-    real(RP) :: qflx_anti(KA,IA,JA,3)  ! anti-diffusive flux
+    real(RP) :: qflx_lo  (KA,IA,JA,3)  ! q times the mass flux, monotone flux [kg/s]
+    real(RP) :: qflx_anti(KA,IA,JA,3)  ! anti-diffusive flux [kg/s]
 
     integer  :: IIS, IIE
     integer  :: JJS, JJE
     integer  :: IIS0, JJS0
+    integer  :: IOFF ! x-offset of the range of the low-order fluxes (0 for TwoD)
     integer  :: i, j, k
     !---------------------------------------------------------------------------
 
+    IOFF = merge( 0, 1, TwoD )
+
     !$acc data copy(QTRCo) &
     !$acc      copyout(qflx_hi) &
-    !$acc      copyin(QTRC, QTRC0, RHOQ_t, DENS0, DENS, mflx_hi, num_diff, &
-    !$acc             GSQRT, MAPF, CDZ, RCDZ, RCDX, RCDY) &
+    !$acc      copyin(QTRC, QTRC0, RHOQ_t, D0, D, DENS0, DENS, mflx_hi, num_diff, CDZ) &
     !$acc      create(qflx_lo, qflx_anti)
 
 #ifdef DEBUG
@@ -142,47 +154,53 @@ contains
     IIE = IIS+IBLOCK-1
 
        ! at (x, y, w)
-       call ATMOS_DYN_FVM_fluxZ_XYZ_tracer( qflx_hi(:,:,:,ZDIR), & ! (out)
-            mflx_hi(:,:,:,ZDIR), QTRC, GSQRT(:,:,:,I_XYW), & ! (in)
+       call ATMOS_DYN_FVM_fluxMFZ_XYZ_tracer( qflx_hi(:,:,:,ZDIR), & ! (out)
+            mflx_hi(:,:,:,ZDIR), QTRC, & ! (in)
             num_diff(:,:,:,ZDIR), & ! (in)
             CDZ, & ! (in)
-            IIS, IIE, JJS, JJE ) ! (in)
+            IIS, IIE, JJS, JJE, & ! (in)
+            FLAG_NUM_DIFF ) ! (in)
 
        ! at (u, y, z)
        if ( .not. TwoD ) &
-       call ATMOS_DYN_FVM_fluxX_XYZ_tracer( qflx_hi(:,:,:,XDIR), & ! (out)
-            mflx_hi(:,:,:,XDIR), QTRC, GSQRT(:,:,:,I_UYZ), & ! (in)
+       call ATMOS_DYN_FVM_fluxMFX_XYZ_tracer( qflx_hi(:,:,:,XDIR), & ! (out)
+            mflx_hi(:,:,:,XDIR), QTRC, & ! (in)
             num_diff(:,:,:,XDIR), & ! (in)
             CDZ, & ! (in)
-            IIS, IIE, JJS, JJE ) ! (in)
+            IIS, IIE, JJS, JJE, & ! (in)
+            FLAG_NUM_DIFF ) ! (in)
 
        ! at (x, v, z)
-       call ATMOS_DYN_FVM_fluxY_XYZ_tracer( qflx_hi(:,:,:,YDIR), & ! (out)
-            mflx_hi(:,:,:,YDIR), QTRC, GSQRT(:,:,:,I_XVZ), & ! (in)
+       call ATMOS_DYN_FVM_fluxMFY_XYZ_tracer( qflx_hi(:,:,:,YDIR), & ! (out)
+            mflx_hi(:,:,:,YDIR), QTRC, & ! (in)
             num_diff(:,:,:,YDIR), & ! (in)
             CDZ, & ! (in)
-            IIS, IIE, JJS, JJE ) ! (in)
+            IIS, IIE, JJS, JJE, & ! (in)
+            FLAG_NUM_DIFF ) ! (in)
        
        if ( FLAG_FCT_TRACER ) then
 
-          call ATMOS_DYN_FVM_fluxZ_XYZ_ud1( qflx_lo(:,:,:,ZDIR), & ! (out)
-               mflx_hi(:,:,:,ZDIR), QTRC0, GSQRT(:,:,:,I_XYW), & ! (in)
+          call ATMOS_DYN_FVM_fluxMFZ_XYZ_ud1( qflx_lo(:,:,:,ZDIR), & ! (out)
+               mflx_hi(:,:,:,ZDIR), QTRC0, & ! (in)
                num_diff(:,:,:,ZDIR), & ! (in)
                CDZ, & ! (in)
-               IIS-1, IIE+1, JJS-1, JJE+1 ) ! (in)
+               IIS-IOFF, IIE+IOFF, JJS-1, JJE+1, & ! (in)
+               FLAG_NUM_DIFF ) ! (in) not used by UD1
 
           if ( .not. TwoD ) &
-          call ATMOS_DYN_FVM_fluxX_XYZ_ud1( qflx_lo(:,:,:,XDIR), & ! (out)
-               mflx_hi(:,:,:,XDIR), QTRC0, GSQRT(:,:,:,I_UYZ), & ! (in)
+          call ATMOS_DYN_FVM_fluxMFX_XYZ_ud1( qflx_lo(:,:,:,XDIR), & ! (out)
+               mflx_hi(:,:,:,XDIR), QTRC0, & ! (in)
                num_diff(:,:,:,XDIR), & ! (in)
                CDZ, & ! (in)
-               IIS-1, IIE+1, JJS-1, JJE+1 ) ! (in)
+               IIS-IOFF, IIE+IOFF, JJS-1, JJE+1, & ! (in)
+               FLAG_NUM_DIFF ) ! (in) not used by UD1
 
-          call ATMOS_DYN_FVM_fluxY_XYZ_ud1( qflx_lo(:,:,:,YDIR), & ! (out)
-               mflx_hi(:,:,:,YDIR), QTRC0, GSQRT(:,:,:,I_XVZ), & ! (in)
+          call ATMOS_DYN_FVM_fluxMFY_XYZ_ud1( qflx_lo(:,:,:,YDIR), & ! (out)
+               mflx_hi(:,:,:,YDIR), QTRC0, & ! (in)
                num_diff(:,:,:,YDIR), & ! (in)
                CDZ, & ! (in)
-               IIS-1, IIE+1, JJS-1, JJE+1 ) ! (in)
+               IIS-IOFF, IIE+IOFF, JJS-1, JJE+1, & ! (in)
+               FLAG_NUM_DIFF ) ! (in) not used by UD1
        end if
 
     enddo
@@ -191,13 +209,15 @@ contains
     if ( FLAG_FCT_TRACER ) then
 
        !$acc wait
+       ! the limiter in the units of the present form: GSQRT := VOL_XYZ, RD* := s and MAPF := (1/s, 1), with the
+       ! densities of the model (see scale_atmos_dyn_fvm_metric_massflux)
        call ATMOS_DYN_FVM_fct( qflx_anti,        & ! (out)
                            QTRC0, DENS0, DENS,   & ! (in)
                            qflx_hi, qflx_lo,     & ! (in)
                            mflx_hi,              & ! (in)
-                           RCDZ, RCDX, RCDY,     & ! (in)
-                           GSQRT(:,:,:,I_XYZ),   & ! (in)
-                           MAPF, TwoD, dtl,      & ! (in)
+                           FCT_RD, FCT_RD, FCT_RD, & ! (in)
+                           VOL_XYZ, FCT_MAPF,    & ! (in)
+                           TwoD, dtl,            & ! (in)
                            FLAG_FCT_ALONG_STREAM ) ! (in)
 
        do JJS = JS, JE, JBLOCK
@@ -206,6 +226,7 @@ contains
        IIE = IIS+IBLOCK-1
 
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc kernels
           do j = JJS, JJE
           do i = IIS, IIE
           do k = KS-1, KE
@@ -213,6 +234,7 @@ contains
           end do
           end do
           end do
+          !$acc end kernels
 
           if ( .not. TwoD ) then
              if ( IIS == IS ) then
@@ -221,6 +243,7 @@ contains
                 IIS0 = IIS
              end if
              !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+             !$acc kernels
              do j = JJS, JJE
              do i = IIS0, IIE
              do k = KS, KE
@@ -228,6 +251,7 @@ contains
              end do
              end do
              end do
+             !$acc end kernels
           end if
 
           if ( JJS == JS ) then
@@ -236,6 +260,7 @@ contains
              JJS0 = JJS
           end if
           !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+          !$acc kernels
           do j = JJS0, JJE
           do i = IIS, IIE
           do k = KS, KE
@@ -243,33 +268,36 @@ contains
           end do
           end do
           end do
+          !$acc end kernels
 
-
+          ! the masses of the cells: no metric
           if ( TwoD ) then
-             !$omp parallel do private(i,j,k) OMP_SCHEDULE_
+             !$omp parallel do private(j,k) OMP_SCHEDULE_
+             !$acc kernels
              do j = JJS, JJE
              do k = KS, KE
-                QTRCo(k,IS,j) = ( QTRC0(k,IS,j) * DENS0(k,IS,j) &
-                                + dtl * ( - ( ( qflx_hi(k,IS,j,ZDIR) - qflx_hi(k-1,IS,j  ,ZDIR)  ) * RCDZ(k) &
-                                            + ( qflx_hi(k,IS,j,YDIR) - qflx_hi(k  ,IS,j-1,YDIR)  ) * RCDY(j) &
-                                          ) * MAPF(IS,j,2) / GSQRT(k,IS,j,I_XYZ) &
-                                + RHOQ_t(k,IS,j) ) ) / DENS(k,IS,j)
+                QTRCo(k,IS,j) = ( QTRC0(k,IS,j) * D0(k,IS,j) &
+                                + dtl * ( - ( ( qflx_hi(k,IS,j,ZDIR) - qflx_hi(k-1,IS,j  ,ZDIR) ) &
+                                            + ( qflx_hi(k,IS,j,YDIR) - qflx_hi(k  ,IS,j-1,YDIR) ) ) &
+                                          + RHOQ_t(k,IS,j) * VOL_XYZ(k,IS,j) ) ) / D(k,IS,j)
              enddo
              enddo
+             !$acc end kernels
           else
              !$omp parallel do private(i,j,k) OMP_SCHEDULE_ collapse(2)
+             !$acc kernels
              do j = JJS, JJE
              do i = IIS, IIE
              do k = KS, KE
-                QTRCo(k,i,j) = ( QTRC0(k,i,j) * DENS0(k,i,j) &
-                               + dtl * ( - ( ( qflx_hi(k,i,j,ZDIR) - qflx_hi(k-1,i  ,j  ,ZDIR)  ) * RCDZ(k) &
-                                           + ( qflx_hi(k,i,j,XDIR) - qflx_hi(k  ,i-1,j  ,XDIR)  ) * RCDX(i) &
-                                           + ( qflx_hi(k,i,j,YDIR) - qflx_hi(k  ,i  ,j-1,YDIR)  ) * RCDY(j) &
-                                         ) * MAPF(i,j,1) * MAPF(i,j,2) / GSQRT(k,i,j,I_XYZ) &
-                               + RHOQ_t(k,i,j) ) ) / DENS(k,i,j)
+                QTRCo(k,i,j) = ( QTRC0(k,i,j) * D0(k,i,j) &
+                               + dtl * ( - ( ( qflx_hi(k,i,j,ZDIR) - qflx_hi(k-1,i  ,j  ,ZDIR) ) &
+                                           + ( qflx_hi(k,i,j,XDIR) - qflx_hi(k  ,i-1,j  ,XDIR) ) &
+                                           + ( qflx_hi(k,i,j,YDIR) - qflx_hi(k  ,i  ,j-1,YDIR) ) ) &
+                                         + RHOQ_t(k,i,j) * VOL_XYZ(k,i,j) ) ) / D(k,i,j)
              enddo
              enddo
              enddo
+             !$acc end kernels
           end if
 
        enddo
@@ -282,37 +310,34 @@ contains
        do IIS = IS, IE, IBLOCK
        IIE = IIS+IBLOCK-1
 
-          ! The divisions by GSQRT and DENS are merged into one, since a division
-          ! costs more than ten multiplications on GPUs.
+          ! the masses of the cells: no metric
           if ( TwoD ) then
              !$omp parallel do default(none) private(j,k) OMP_SCHEDULE_ &
-             !$omp shared(JJS,JJE,IS,KS,KE,QTRCo,QTRC0,DENS0,dtl,qflx_hi,RCDZ,RCDY,MAPF) &
-             !$omp shared(GSQRT,RHOQ_t,DENS) 
+             !$omp shared(JJS,JJE,IS,KS,KE,QTRCo,QTRC0,D0,dtl,qflx_hi) &
+             !$omp shared(VOL_XYZ,RHOQ_t,D)
              !$acc kernels async
              do j = JJS, JJE
              do k = KS, KE
-                QTRCo(k,IS,j) = ( QTRC0(k,IS,j) * DENS0(k,IS,j) * GSQRT(k,IS,j,I_XYZ) &
-                                + dtl * ( - ( ( qflx_hi(k,IS,j,ZDIR) - qflx_hi(k-1,IS,j  ,ZDIR)  ) * RCDZ(k) &
-                                            + ( qflx_hi(k,IS,j,YDIR) - qflx_hi(k  ,IS,j-1,YDIR)  ) * RCDY(j) &
-                                           ) * MAPF(IS,j,2) &
-                               + RHOQ_t(k,IS,j) * GSQRT(k,IS,j,I_XYZ) ) ) / ( DENS(k,IS,j) * GSQRT(k,IS,j,I_XYZ) )
+                QTRCo(k,IS,j) = ( QTRC0(k,IS,j) * D0(k,IS,j) &
+                                + dtl * ( - ( ( qflx_hi(k,IS,j,ZDIR) - qflx_hi(k-1,IS,j  ,ZDIR) ) &
+                                            + ( qflx_hi(k,IS,j,YDIR) - qflx_hi(k  ,IS,j-1,YDIR) ) ) &
+                                          + RHOQ_t(k,IS,j) * VOL_XYZ(k,IS,j) ) ) / D(k,IS,j)
              enddo
              enddo
              !$acc end kernels
           else
              !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
-             !$omp shared(JJS,JJE,IIS,IIE,KS,KE,QTRCo,QTRC0,DENS0,dtl,qflx_hi,RCDZ,RCDX,RCDY,MAPF) &
-             !$omp shared(GSQRT,RHOQ_t,DENS) 
+             !$omp shared(JJS,JJE,IIS,IIE,KS,KE,QTRCo,QTRC0,D0,dtl,qflx_hi) &
+             !$omp shared(VOL_XYZ,RHOQ_t,D)
              !$acc kernels async
              do j = JJS, JJE
              do i = IIS, IIE
              do k = KS, KE
-                QTRCo(k,i,j) = ( QTRC0(k,i,j) * DENS0(k,i,j) * GSQRT(k,i,j,I_XYZ) &
-                               + dtl * ( - ( ( qflx_hi(k,i,j,ZDIR) - qflx_hi(k-1,i  ,j  ,ZDIR)  ) * RCDZ(k) &
-                                           + ( qflx_hi(k,i,j,XDIR) - qflx_hi(k  ,i-1,j  ,XDIR)  ) * RCDX(i) &
-                                           + ( qflx_hi(k,i,j,YDIR) - qflx_hi(k  ,i  ,j-1,YDIR)  ) * RCDY(j) &
-                                           ) * MAPF(i,j,1) * MAPF(i,j,2) &
-                               + RHOQ_t(k,i,j) * GSQRT(k,i,j,I_XYZ) ) ) / ( DENS(k,i,j) * GSQRT(k,i,j,I_XYZ) )
+                QTRCo(k,i,j) = ( QTRC0(k,i,j) * D0(k,i,j) &
+                               + dtl * ( - ( ( qflx_hi(k,i,j,ZDIR) - qflx_hi(k-1,i  ,j  ,ZDIR) ) &
+                                           + ( qflx_hi(k,i,j,XDIR) - qflx_hi(k  ,i-1,j  ,XDIR) ) &
+                                           + ( qflx_hi(k,i,j,YDIR) - qflx_hi(k  ,i  ,j-1,YDIR) ) ) &
+                                         + RHOQ_t(k,i,j) * VOL_XYZ(k,i,j) ) ) / D(k,i,j)
              enddo
              enddo
              enddo

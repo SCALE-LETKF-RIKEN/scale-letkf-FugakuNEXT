@@ -155,6 +155,11 @@ contains
     ! The 8-direction test is on grid 1, where the tags of vars8_3D_mpi used to collide
     call test_vars8_pc_same_grid( KA, IA, IS, IE, JA, JS, JE, 1 )
 
+    ! the EN exchange (issue #4244): on grid 1 and on a grid with IHALO = 4 and JHALO = 3
+    call test_vars_EN( KA, IA, IS, IE, JA, JS, JE, 1 )
+    call COMM_regist( KA2, IA2, JA2, IHALO2, JHALO2, gid )
+    call test_vars_EN( KA2, IA2, IS2, IE2, JA2, JS2, JE2, gid )
+
     ! a persistent variable (4-direction) and a non-persistent one on the same grid:
     ! the sequential number of the persistent variable is 1
     call COMM_regist( KA2, IA2, JA2, IHALO2, JHALO2, gid )
@@ -691,6 +696,114 @@ contains
     deallocate( a3d )
 
   end subroutine test_vars8_pc_same_grid
+
+  !> The EN exchange (COMM_vars_EN_init, COMM_vars_EN, issue #4244): the column i = IE+1 (j = JS:JE)
+  !> is the column i = IS of the neighbor in E, and the row j = JE+1 (i = IS:IE) the row j = JS of
+  !> the neighbor in N, cell by cell; without a neighbor they are not changed. With persistent
+  !> communication, no other point is changed; without it (the 8-direction exchange), only that
+  !> column and that row are checked. Twice, to start the persistent requests again, with the
+  !> values negated in the second round (a column left in the packing buffer from the first round
+  !> would not match).
+  !> The grid must have no persistent variables.
+  subroutine test_vars_EN( KA, IA, IS, IE, JA, JS, JE, gid )
+    use dc_test, only: &
+         AssertEqual
+    use scale_prc, only: &
+         PRC_myrank
+    use scale_prc_cartesC, only: &
+         PRC_next, &
+         PRC_N, &
+         PRC_E, &
+         PRC_HAS_N, &
+         PRC_HAS_E, &
+         PRC_TwoD
+    use scale_comm_cartesC, only: &
+         COMM_vars_EN_init, &
+         COMM_vars_finalize, &
+         COMM_vars_EN, &
+         COMM_wait, &
+         COMM_get_vsize_max
+    implicit none
+    integer, intent(in) :: KA, IA, IS, IE, JA, JS, JE
+    integer, intent(in) :: gid
+
+    real(RP), parameter :: undef = -1.0_RP
+    real(RP), allocatable :: a3d(:,:,:)
+    real(RP) :: expect(KA,IA,JA)
+    logical  :: pers
+    integer  :: nbad
+    integer  :: vid
+    integer  :: n, k, i, j
+
+    write(*,*) "Test the EN exchange"
+
+    allocate( a3d(KA,IA,JA) )
+    !$acc enter data create(a3d)
+
+    vid = COMM_get_vsize_max()
+    call COMM_vars_EN_init( 'EN', a3d, vid, gid=gid )
+    pers = pc_assigned( "EN", vid, gid )
+
+    do n = 1, 2
+       a3d(:,:,:) = undef
+       do j = JS, JE
+       do i = IS, IE
+       do k = 1, KA
+          a3d(k,i,j) = val_EN( PRC_myrank, k, i, j, n )
+       end do
+       end do
+       end do
+       expect(:,:,:) = a3d(:,:,:)
+       if ( PRC_HAS_E .and. IE+1 <= IA .and. .not. PRC_TwoD ) then
+          do j = JS, JE
+          do k = 1, KA
+             expect(k,IE+1,j) = val_EN( PRC_next(PRC_E), k, IS, j, n )
+          end do
+          end do
+       end if
+       if ( PRC_HAS_N ) then
+          do i = IS, IE
+          do k = 1, KA
+             expect(k,i,JE+1) = val_EN( PRC_next(PRC_N), k, i, JS, n )
+          end do
+          end do
+       end if
+       !$acc update device(a3d)
+
+       call COMM_vars_EN( a3d, vid, gid=gid )
+       call COMM_wait( a3d, vid, .false., gid=gid )
+       !$acc update host(a3d)
+
+       nbad = 0
+       do j = 1, JA
+       do i = 1, IA
+          if ( .not. pers .and. .not. ( ( i == IE+1 .and. JS <= j .and. j <= JE ) .or. &
+                                        ( j == JE+1 .and. IS <= i .and. i <= IE ) .or. &
+                                        ( IS <= i .and. i <= IE .and. JS <= j .and. j <= JE ) ) ) cycle
+          do k = 1, KA
+             if ( a3d(k,i,j) /= expect(k,i,j) ) nbad = nbad + 1
+          end do
+       end do
+       end do
+       call AssertEqual( "EN: the points that differ from the expected values", 0, nbad )
+    end do
+
+    call COMM_vars_finalize( gid )
+    !$acc exit data delete(a3d)
+    deallocate( a3d )
+
+  end subroutine test_vars_EN
+
+  !> The value of the point (k,i,j) of the process rank in the round n of test_vars_EN (negated in
+  !> the second round; below 2**24 in magnitude, exact in single precision, for up to 16 processes)
+  function val_EN( rank, k, i, j, n ) result(v)
+    implicit none
+    integer, intent(in) :: rank, k, i, j, n
+    real(RP) :: v
+
+    v = real( ( 3 - 2 * n ) * ( ( ( rank * 100 + j ) * 100 + i ) * 100 + k ), RP )
+
+  end function val_EN
 
   !> Exchange a persistent variable (4-direction) and a non-persistent one on the same grid
   !> at the same time, posted in a rank-dependent order. The sequential number of the

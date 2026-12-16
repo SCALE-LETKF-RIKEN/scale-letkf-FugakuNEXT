@@ -125,6 +125,7 @@ OBJS = \
 	$(BUILD_DIR)/scale_atmos_grid_icoA_index.o \
 	$(BUILD_DIR)/scale_atmos_dyn.o \
 	$(BUILD_DIR)/scale_atmos_dyn_common.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_denscol.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_cd2.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_cd4.o	\
@@ -136,13 +137,16 @@ OBJS = \
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_ud5.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_ud7.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_metric.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_fvm_metric_massflux.o \
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_numfilter.o \
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_fct.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_rkcommon.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_large.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_large_euler.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_tinteg_large_rk2.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_large_rk3.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_euler.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_rk3.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_rk4.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_rk7s6o.o \
@@ -154,8 +158,11 @@ OBJS = \
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_large.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_large_fvm_heve.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short.o \
+	$(BUILD_DIR)/scale_atmos_dyn_fvm_velocity.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_fvm_helper.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_heve.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hevi.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hevi_split_explicit.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hivi.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_tracer.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_tracer_fvm_heve.o \
@@ -235,6 +242,7 @@ OBJS = \
 OBJS_FOR_DYN = \
 	$(BUILD_DIR)/scale_atmos_dyn.o \
 	$(BUILD_DIR)/scale_atmos_dyn_common.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_denscol.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_cd2.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_cd4.o	\
@@ -246,10 +254,12 @@ OBJS_FOR_DYN = \
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_ud5.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_flux_ud7.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_fvm_metric.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_fvm_metric_massflux.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_large.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_large_euler.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_large_rk3.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_euler.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_rk3.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_rk4.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tinteg_short_rk7s6o.o \
@@ -260,8 +270,11 @@ OBJS_FOR_DYN = \
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_large.o \
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_large_fvm_heve.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short.o \
+	$(BUILD_DIR)/scale_atmos_dyn_fvm_velocity.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_fvm_helper.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_heve.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hevi.o	\
+	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hevi_split_explicit.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hivi.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_tracer.o	\
 	$(BUILD_DIR)/scale_atmos_dyn_tstep_tracer_fvm_heve.o	\
@@ -439,7 +452,8 @@ $(BUILD_DIR)/scale_atmos_dyn_tstep_large_fvm_heve.o: scale_atmos_dyn_tstep_large
 $(BUILD_DIR)/scale_atmos_dyn_tstep_tracer_fvm_heve.o: scale_atmos_dyn_tstep_tracer_fvm_heve.F90
 
 # include files of code, which makedepend does not track
-$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hevi.o $(BUILD_DIR)/scale_atmos_phy_bl_common.o: \
+$(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hevi.o $(BUILD_DIR)/scale_atmos_dyn_tstep_short_fvm_hevi_split_explicit.o \
+	$(BUILD_DIR)/scale_atmos_phy_bl_common.o: \
 	$(SCALELIBDIR)/include/matrix_solver_tridiagonal_pm.h $(SCALELIBDIR)/include/matrix_solver_tridiagonal_pm_decl.h
 
 $(BUILD_DIR)/%.o : %.F90

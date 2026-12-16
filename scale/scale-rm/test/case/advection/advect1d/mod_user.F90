@@ -34,9 +34,6 @@ module mod_user
   use scale_comm_cartesC, only: &
        COMM_datatype, &
        COMM_world
-  use scale_atmos_dyn_fvm_flux, only: &
-       ATMOS_DYN_FVM_flux_setup, &
-       ATMOS_DYN_FVM_fluxX_XYZ
   use scale_time, only: &
        DTSEC => TIME_DTSEC, &
        NOWDAYSEC => TIME_NOWDAYSEC

@@ -9,11 +9,6 @@
 !! arrays, callers must wait before host access/transfers or work on another
 !! queue; calls between kernels on the same queue preserve their order.
 !!
-!! The fluxZJ routines use the boundary treatment and map factors of upstream
-!! e016ebc73 (#3754). The separate routines retain this branch's earlier formulae
-!! for the tracer and low-order FCT paths. References below to equivalent separate
-!! routines describe the upstream version.
-!!
 !! @author Team SCALE
 !!
 !<
@@ -50,31 +45,21 @@ module scale_atmos_dyn_fvm_flux_cd2
   !
   public :: ATMOS_DYN_FVM_flux_valueW_Z_cd2
 
-  public :: ATMOS_DYN_FVM_fluxZ_XYZ_cd2
-  public :: ATMOS_DYN_FVM_fluxX_XYZ_cd2
-  public :: ATMOS_DYN_FVM_fluxY_XYZ_cd2
+  ! the fluxes of a scalar at XYZ with the mass flux and num_diff integrated over the faces (issue #3869)
+  public :: ATMOS_DYN_FVM_fluxMFZ_XYZ_cd2
+  public :: ATMOS_DYN_FVM_fluxMFX_XYZ_cd2
+  public :: ATMOS_DYN_FVM_fluxMFY_XYZ_cd2
 
-  public :: ATMOS_DYN_FVM_fluxZ_XYW_cd2
-  public :: ATMOS_DYN_FVM_fluxJ13_XYW_cd2
-  public :: ATMOS_DYN_FVM_fluxJ23_XYW_cd2
-  public :: ATMOS_DYN_FVM_fluxX_XYW_cd2
-  public :: ATMOS_DYN_FVM_fluxY_XYW_cd2
-
-  public :: ATMOS_DYN_FVM_fluxZ_UYZ_cd2
-  public :: ATMOS_DYN_FVM_fluxJ13_UYZ_cd2
-  public :: ATMOS_DYN_FVM_fluxJ23_UYZ_cd2
-  public :: ATMOS_DYN_FVM_fluxX_UYZ_cd2
-  public :: ATMOS_DYN_FVM_fluxY_UYZ_cd2
-
-  public :: ATMOS_DYN_FVM_fluxZ_XVZ_cd2
-  public :: ATMOS_DYN_FVM_fluxJ13_XVZ_cd2
-  public :: ATMOS_DYN_FVM_fluxJ23_XVZ_cd2
-  public :: ATMOS_DYN_FVM_fluxX_XVZ_cd2
-  public :: ATMOS_DYN_FVM_fluxY_XVZ_cd2
-
-  public :: ATMOS_DYN_FVM_fluxZJ_XYW_cd2
-  public :: ATMOS_DYN_FVM_fluxZJ_UYZ_cd2
-  public :: ATMOS_DYN_FVM_fluxZJ_XVZ_cd2
+  ! momentum fluxes in the mass-flux form (issue #3869)
+  public :: ATMOS_DYN_FVM_fluxMFZ_XYW_cd2
+  public :: ATMOS_DYN_FVM_fluxMFX_XYW_cd2
+  public :: ATMOS_DYN_FVM_fluxMFY_XYW_cd2
+  public :: ATMOS_DYN_FVM_fluxMFZ_UYZ_cd2
+  public :: ATMOS_DYN_FVM_fluxMFX_UYZ_cd2
+  public :: ATMOS_DYN_FVM_fluxMFY_UYZ_cd2
+  public :: ATMOS_DYN_FVM_fluxMFZ_XVZ_cd2
+  public :: ATMOS_DYN_FVM_fluxMFX_XVZ_cd2
+  public :: ATMOS_DYN_FVM_fluxMFY_XVZ_cd2
 
   !-----------------------------------------------------------------------------
   !
@@ -84,12 +69,6 @@ module scale_atmos_dyn_fvm_flux_cd2
   !
   !++ Private procedure
   !
-#if 1
-! weight for full-level k+1; weight for k is 1 - F2H(k,q)
-#define F2H(k,q) (CDZ(k)*GSQRT(k,i,j)/(CDZ(k)*GSQRT(k,i,j)+CDZ(k+1)*GSQRT(k+1,i,j)))
-#else
-#define F2H(k,q) 0.5_RP
-#endif
   !-----------------------------------------------------------------------------
   !
   !++ Private parameters & variables
@@ -105,6 +84,9 @@ module scale_atmos_dyn_fvm_flux_cd2
 contains
   !-----------------------------------------------------------------------------
   !> value at XYW
+  !!
+  !! valW(k) is the value at the face between the full levels k and k+1, for k = KS to KE-1, with the
+  !! order reduced near KS and KE so that val is used at KS to KE only.
 !OCL SERIAL
   subroutine ATMOS_DYN_FVM_flux_valueW_Z_cd2( &
        valW,             &
@@ -122,6 +104,7 @@ contains
     integer  :: k
     !---------------------------------------------------------------------------
 
+    !$acc loop independent
     do k = KS, KE-1
 #ifdef DEBUG
        call CHECK( __LINE__, mflx(k) )
@@ -136,22 +119,23 @@ contains
     k = IUNDEF
 #endif
 
-#ifdef DEBUG
-
-#endif
-
 
     return
   end subroutine ATMOS_DYN_FVM_flux_ValueW_Z_cd2
 
   !-----------------------------------------------------------------------------
   !> calculation z-flux at XYZ
-  subroutine ATMOS_DYN_FVM_fluxZ_XYZ_cd2( &
+  !!
+  !! flux(k,i,j) is the flux through the face between the full levels k and k+1, for k = KS to KE-1;
+  !! flux(KS-1,i,j) = flux(KE,i,j) = 0. The order is reduced near KS and KE so that mflx is used
+  !! at KS to KE-1 and val at KS to KE only.
+  subroutine ATMOS_DYN_FVM_fluxMFZ_XYZ_cd2( &
        flux,              &
-       mflx, val, GSQRT,  &
+       mflx, val,         &
        num_diff,          &
        CDZ,               &
-       IIS, IIE, JJS, JJE )
+       IIS, IIE, JJS, JJE, &
+       FLAG_NUM_DIFF      )
     use scale_const, only: &
       EPS => CONST_EPS
     implicit none
@@ -159,1235 +143,20 @@ contains
     real(RP), intent(inout) :: flux    (KA,IA,JA)
     real(RP), intent(in)  :: mflx    (KA,IA,JA)
     real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     integer,  intent(in)  :: IIS, IIE, JJS, JJE
+    logical,  intent(in)  :: FLAG_NUM_DIFF !< add num_diff (.false.: num_diff is not read)
 
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
     !$omp parallel default(none) private(i,j,k, vel)                    &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,GSQRT,num_diff,EPS)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff,FLAG_NUM_DIFF,EPS)
 
-    !$acc data copy(flux) copyin(mflx, val, GSQRT, num_diff, CDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, KE-1
-#ifdef DEBUG
-       call CHECK( __LINE__, mflx(k,i,j) )
-
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k+1,i,j) )
-
-#endif
-       vel = mflx(k,i,j)
-       flux(k,i,j) = vel &
-                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-
-#endif
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxZ_XYZ_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation X-flux at XYZ
-  subroutine ATMOS_DYN_FVM_fluxX_XYZ_cd2( &
-       flux,              &
-       mflx, val, GSQRT,  &
-       num_diff,          &
-       CDZ,               &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mflx    (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ(KA)
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
-    !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,GSQRT,num_diff)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS-1, IIE
-    do k = KS, KE
-#ifdef DEBUG
-       call CHECK( __LINE__, mflx(k,i,j) )
-
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k,i+1,j) )
-
-#endif
-       vel = mflx(k,i,j)
-       flux(k,i,j) = vel &
-                   * ( F2 * ( val(k,i+1,j)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    enddo
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxX_XYZ_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation Y-flux at XYZ
-  subroutine ATMOS_DYN_FVM_fluxY_XYZ_cd2( &
-       flux,              &
-       mflx, val, GSQRT,  &
-       num_diff,          &
-       CDZ,               &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mflx    (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ(KA)
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
-    !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,GSQRT,num_diff)
-    !$acc parallel loop collapse(3) async
-    do j = JJS-1, JJE
-    do i = IIS, IIE
-    do k = KS, KE
-#ifdef DEBUG
-       call CHECK( __LINE__, mflx(k,i,j) )
-
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k,i,j+1) )
-
-#endif
-       vel = mflx(k,i,j)
-       flux(k,i,j) = vel &
-                   * ( F2 * ( val(k,i,j+1)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    enddo
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxY_XYZ_cd2
-
-
-  !-----------------------------------------------------------------------------
-  !> calculation z-flux at XYW
-  subroutine ATMOS_DYN_FVM_fluxZ_XYW_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       GSQRT, J33G,       &
-       num_diff,          &
-       CDZ, FDZ,          &
-       dtrk,              &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    real(RP), intent(in)  :: FDZ     (KA-1)
-    real(RP), intent(in)  :: dtrk
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    ! note than z-index is added by -1
-
-    !$omp parallel default(none) private(i,j,k,vel)  &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,flux,J33G,GSQRT,num_diff,DENS,FDZ,dtrk)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ, FDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS+1, KE-1
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k-1,i,j) )
-       call CHECK( __LINE__, mom(k  ,i,j) )
-
-       call CHECK( __LINE__, val(k-1,i,j) )
-       call CHECK( __LINE__, val(k,i,j) )
-
-#endif
-       vel = ( 0.5_RP * ( mom(k-1,i,j) &
-                        + mom(k,i,j) ) ) &
-           / DENS(k,i,j)
-       flux(k-1,i,j) = J33G * vel &
-                   * ( F2 * ( val(k,i,j)+val(k-1,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-
-
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
-       ! The flux at KS can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP ! k = KS
-
-
-
-       flux(KE-1,i,j) = 0.0_RP ! k = KE
-       flux(KE  ,i,j) = 0.0_RP ! k = KE+1
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxZ_XYW_cd2
-
-
-  !-----------------------------------------------------------------------------
-  !> calculation J13-flux at XYW
-  subroutine ATMOS_DYN_FVM_fluxJ13_XYW_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       GSQRT, J13G, RMAPF, &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J13G,RMAPF)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J13G, RMAPF, CDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS+2, KE-1
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i-1,j) ) ) &
-           / DENS(k,i,j)
-       vel = vel * J13G(k,i,j)
-       flux(k-1,i,j) = vel * RMAPF(i,j,+2) &
-                   * ( F2 * ( val(k,i,j)+val(k-1,i,j) ) )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
-       ! The flux at KS can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP ! k = KS
-
-       ! physically incorrect but for numerical stability
-       vel = ( ( 0.5_RP * ( mom(KS+1,i,j)+mom(KS+1,i-1,j) ) ) / DENS(KS+1,i,j) &
-             + ( 0.5_RP * ( mom(KS,i,j)+mom(KS,i-1,j) ) ) / DENS(KS  ,i,j) ) * 0.5_RP
-!       vel = ( 0.5_RP * ( mom(KS+1,i,j)+mom(KS+1,i-1,j) ) ) &
-!           / DENS(KS+1,i,j)
-       vel = vel * J13G(KS+1,i,j)
-       flux(KS,i,j) =  vel * RMAPF(i,j,+2) &
-                   * ( F2 * ( val(KS+1,i,j)+val(KS,i,j) ) ) ! k = KS+1
-
-
-       flux(KE-1,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxJ13_XYW_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation J23-flux at XYW
-  subroutine ATMOS_DYN_FVM_fluxJ23_XYW_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       GSQRT, J23G, RMAPF, &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J23G,RMAPF)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, J23G, RMAPF, CDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS+2, KE-1
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i,j-1) ) ) &
-           / DENS(k,i,j)
-       vel = vel * J23G(k,i,j)
-       flux(k-1,i,j) = vel * RMAPF(i,j,+1) &
-                   * ( F2 * ( val(k,i,j)+val(k-1,i,j) ) )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS.
-       ! The flux at KS can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP ! k = KS
-
-       ! physically incorrect but for numerical stability
-       vel = ( ( 0.5_RP * ( mom(KS+1,i,j)+mom(KS+1,i,j-1) ) ) / DENS(KS+1,i,j) &
-             + ( 0.5_RP * ( mom(KS,i,j)+mom(KS,i,j-1) ) ) / DENS(KS  ,i,j) ) * 0.5_RP
-!       vel = ( 0.5_RP * ( mom(KS+1,i,j)+mom(KS+1,i,j-1) ) ) &
-!           / DENS(KS+1,i,j)
-       vel = vel * J23G(KS+1,i,j)
-       flux(KS,i,j) =  vel * RMAPF(i,j,+1) &
-                   * ( F2 * ( val(KS+1,i,j)+val(KS,i,j) ) ) ! k = KS+1
-
-
-       flux(KE-1,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxJ23_XYW_cd2
-  !-----------------------------------------------------------------------------
-  !> calculation of the vertical flux at XYW: the three parts with one face value
-  !!
-  !! The three parts of the vertical flux of rho*w, those of ATMOS_DYN_FVM_fluxZ_XYW_cd2 (flux),
-  !! ATMOS_DYN_FVM_fluxJ13_XYW_cd2 (fluxJ13) and ATMOS_DYN_FVM_fluxJ23_XYW_cd2 (fluxJ23), are computed
-  !! with one face value (issue #3754). With the central scheme the face value does not depend on the velocity,
-  !! so the parts are those of the separate routines, except for the rounding.
-  !! The orders at the levels are those of ATMOS_DYN_FVM_fluxZ_XYW_cd2, and the fluxes at the full levels KS and KE,
-  !! whose face value does not depend on the direction, are those of the separate routines.
-  !! With TwoD, the part of J13G is not computed (fluxJ13 is not changed), and momx is not used.
-  subroutine ATMOS_DYN_FVM_fluxZJ_XYW_cd2( &
-       flux, fluxJ13, fluxJ23,   &
-       momz, momx, momy, val,    &
-       DENS, GSQRT,              &
-       J33G, J13G, J23G, MAPF,   &
-       num_diff,                 &
-       CDZ, FDZ, dtrk, TwoD,     &
-       IIS, IIE, JJS, JJE        )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ13 (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ23 (KA,IA,JA)
-    real(RP), intent(in)  :: momz    (KA,IA,JA)
-    real(RP), intent(in)  :: momx    (KA,IA,JA)
-    real(RP), intent(in)  :: momy    (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: MAPF    (   IA,JA,2) !< map factor
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    real(RP), intent(in)  :: FDZ     (KA-1)
-    real(RP), intent(in)  :: dtrk
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: vz, vx, vy ! velocities of the parts: J33G w, m_x J13G u, m_y J23G v
-    real(RP) :: fv         ! face value
-    real(RP) :: wlo, wup ! weights of the extrapolation of the face values at KS and KE
-    real(RP) :: cl(3), cu(3) ! weights of the velocities at KS and KE
-    real(RP) :: cl1, cl2, cl3, cu1, cu2, cu3 ! the same as scalars, passed to the async kernel by value
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    call bnd_face_weights( CDZ, wlo, wup )
-    call bnd_extrap_weights( CDZ, cl, cu )
-    cl1 = cl(1); cl2 = cl(2); cl3 = cl(3)
-    cu1 = cu(1); cu2 = cu(2); cu3 = cu(3)
-
-    !$omp parallel default(none) private(i,j,k,vel,vz,vx,vy,fv) &
-    !$omp shared(wlo,wup) &
-    !$omp shared(cl1,cl2,cl3,cu1,cu2,cu3,TwoD) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,momz,momx,momy,val,DENS,GSQRT,J33G,J13G,J23G,MAPF,num_diff) &
-    !$omp shared(flux,fluxJ13,fluxJ23)
-
-    !$acc data copy(flux, fluxJ13, fluxJ23) &
-    !$acc      copyin(momz, momx, momy, val, DENS, GSQRT, J13G, J23G, MAPF, num_diff, CDZ, FDZ)
-
-    if ( .not. TwoD ) then
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS+1, max( KE-1, KS )
-#ifdef DEBUG
-       call CHECK( __LINE__, momz(k-1,i,j) )
-       call CHECK( __LINE__, momz(k  ,i,j) )
-       call CHECK( __LINE__, momx(k,i  ,j) )
-       call CHECK( __LINE__, momx(k,i-1,j) )
-       call CHECK( __LINE__, momy(k,i,j  ) )
-       call CHECK( __LINE__, momy(k,i,j-1) )
-       call CHECK( __LINE__, val(k-1,i,j) )
-       call CHECK( __LINE__, val(k,i,j) )
-#endif
-       vel = ( 0.5_RP * ( momz(k-1,i,j) &
-                               + momz(k,i,j) ) ) &
-           / DENS(k,i,j)
-       vz = J33G * vel
-       vx = ( 0.5_RP * ( momx(k,i,j)+momx(k,i-1,j) ) ) &
-          / DENS(k,i,j)
-       vx = vx * J13G(k,i,j)
-       vx = vx * MAPF(i,j,1)
-       vy = ( 0.5_RP * ( momy(k,i,j)+momy(k,i,j-1) ) ) &
-          / DENS(k,i,j)
-       vy = vy * J23G(k,i,j)
-       vy = vy * MAPF(i,j,2)
-       fv = F2 * ( val(k,i,j)+val(k-1,i,j) )
-       flux(k-1,i,j) = vz * fv &
-                          + GSQRT(k,i,j) * num_diff(k,i,j)
-       fluxJ13(k-1,i,j) = vx * fv
-       fluxJ23(k-1,i,j) = vy * fv
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    !$acc loop independent collapse(2)
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-#endif
-       ! The fluxes at KS and KE are set last: the boundary levels overlap them when KMAX is small.
-       ! k = KS and KE: as ATMOS_DYN_FVM_fluxZ_XYW_cd2 and ATMOS_DYN_FVM_fluxJ13_XYW_cd2
-       if ( KE - KS >= 2 ) then
-#ifdef DEBUG
-          call CHECK( __LINE__, momz(KS  ,i,j) )
-          call CHECK( __LINE__, momz(KE-1,i,j) )
-          call CHECK( __LINE__, val(KS  ,i,j) )
-          call CHECK( __LINE__, val(KS+1,i,j) )
-          call CHECK( __LINE__, val(KE-1,i,j) )
-          call CHECK( __LINE__, val(KE-2,i,j) )
-#endif
-          fv = val(KS,i,j) + wlo * ( val(KS,i,j) - val(KS+1,i,j) )
-          vel = 0.5_RP * momz(KS,i,j) / DENS(KS,i,j)
-          flux(KS-1,i,j) = J33G * vel * fv ! k = KS
-          vel = ( cl1 * J13G(KS  ,i,j) * ( 0.5_RP * ( momx(KS,i,j)+momx(KS,i-1,j) ) ) &
-                + cl2 * J13G(KS+1,i,j) * ( 0.5_RP * ( momx(KS+1,i,j)+momx(KS+1,i-1,j) ) ) &
-                + cl3 * J13G(KS+2,i,j) * ( 0.5_RP * ( momx(KS+2,i,j)+momx(KS+2,i-1,j) ) ) ) &
-              / DENS(KS,i,j)
-          fluxJ13(KS-1,i,j) = vel * MAPF(i,j,1) * fv
-          vel = ( cl1 * J23G(KS  ,i,j) * ( 0.5_RP * ( momy(KS,i,j)+momy(KS,i,j-1) ) ) &
-                + cl2 * J23G(KS+1,i,j) * ( 0.5_RP * ( momy(KS+1,i,j)+momy(KS+1,i,j-1) ) ) &
-                + cl3 * J23G(KS+2,i,j) * ( 0.5_RP * ( momy(KS+2,i,j)+momy(KS+2,i,j-1) ) ) ) &
-              / DENS(KS,i,j)
-          fluxJ23(KS-1,i,j) = vel * MAPF(i,j,2) * fv
-          fv = val(KE-1,i,j) + wup * ( val(KE-1,i,j) - val(KE-2,i,j) )
-          vel = 0.5_RP * momz(KE-1,i,j) / DENS(KE,i,j)
-          flux(KE-1,i,j) = J33G * vel * fv ! k = KE
-          vel = ( cu1 * J13G(KE  ,i,j) * ( 0.5_RP * ( momx(KE,i,j)+momx(KE,i-1,j) ) ) &
-                + cu2 * J13G(KE-1,i,j) * ( 0.5_RP * ( momx(KE-1,i,j)+momx(KE-1,i-1,j) ) ) &
-                + cu3 * J13G(KE-2,i,j) * ( 0.5_RP * ( momx(KE-2,i,j)+momx(KE-2,i-1,j) ) ) ) &
-              / DENS(KE,i,j)
-          fluxJ13(KE-1,i,j) = vel * MAPF(i,j,1) * fv
-          vel = ( cu1 * J23G(KE  ,i,j) * ( 0.5_RP * ( momy(KE,i,j)+momy(KE,i,j-1) ) ) &
-                + cu2 * J23G(KE-1,i,j) * ( 0.5_RP * ( momy(KE-1,i,j)+momy(KE-1,i,j-1) ) ) &
-                + cu3 * J23G(KE-2,i,j) * ( 0.5_RP * ( momy(KE-2,i,j)+momy(KE-2,i,j-1) ) ) ) &
-              / DENS(KE,i,j)
-          fluxJ23(KE-1,i,j) = vel * MAPF(i,j,2) * fv
-       else
-          flux   (KS-1,i,j) = 0.0_RP ! k = KS
-          flux   (KE-1,i,j) = 0.0_RP ! k = KE
-          fluxJ13(KS-1,i,j) = 0.0_RP
-          fluxJ13(KE-1,i,j) = 0.0_RP
-          fluxJ23(KS-1,i,j) = 0.0_RP
-          fluxJ23(KE-1,i,j) = 0.0_RP
-       end if
-       flux(KE  ,i,j) = 0.0_RP ! k = KE+1
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    else ! TwoD: without the part of J13G
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS+1, max( KE-1, KS )
-#ifdef DEBUG
-       call CHECK( __LINE__, momz(k-1,i,j) )
-       call CHECK( __LINE__, momz(k  ,i,j) )
-       call CHECK( __LINE__, momy(k,i,j  ) )
-       call CHECK( __LINE__, momy(k,i,j-1) )
-       call CHECK( __LINE__, val(k-1,i,j) )
-       call CHECK( __LINE__, val(k,i,j) )
-#endif
-       vel = ( 0.5_RP * ( momz(k-1,i,j) &
-                               + momz(k,i,j) ) ) &
-           / DENS(k,i,j)
-       vz = J33G * vel
-       vy = ( 0.5_RP * ( momy(k,i,j)+momy(k,i,j-1) ) ) &
-          / DENS(k,i,j)
-       vy = vy * J23G(k,i,j)
-       vy = vy * MAPF(i,j,2)
-       fv = F2 * ( val(k,i,j)+val(k-1,i,j) )
-       flux(k-1,i,j) = vz * fv &
-                          + GSQRT(k,i,j) * num_diff(k,i,j)
-       fluxJ23(k-1,i,j) = vy * fv
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    !$acc loop independent collapse(2)
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-#endif
-       ! The fluxes at KS and KE are set last: the boundary levels overlap them when KMAX is small.
-       ! k = KS and KE: as ATMOS_DYN_FVM_fluxZ_XYW_cd2 and ATMOS_DYN_FVM_fluxJ13_XYW_cd2
-       if ( KE - KS >= 2 ) then
-#ifdef DEBUG
-          call CHECK( __LINE__, momz(KS  ,i,j) )
-          call CHECK( __LINE__, momz(KE-1,i,j) )
-          call CHECK( __LINE__, val(KS  ,i,j) )
-          call CHECK( __LINE__, val(KS+1,i,j) )
-          call CHECK( __LINE__, val(KE-1,i,j) )
-          call CHECK( __LINE__, val(KE-2,i,j) )
-#endif
-          fv = val(KS,i,j) + wlo * ( val(KS,i,j) - val(KS+1,i,j) )
-          vel = 0.5_RP * momz(KS,i,j) / DENS(KS,i,j)
-          flux(KS-1,i,j) = J33G * vel * fv ! k = KS
-          vel = ( cl1 * J23G(KS  ,i,j) * ( 0.5_RP * ( momy(KS,i,j)+momy(KS,i,j-1) ) ) &
-                + cl2 * J23G(KS+1,i,j) * ( 0.5_RP * ( momy(KS+1,i,j)+momy(KS+1,i,j-1) ) ) &
-                + cl3 * J23G(KS+2,i,j) * ( 0.5_RP * ( momy(KS+2,i,j)+momy(KS+2,i,j-1) ) ) ) &
-              / DENS(KS,i,j)
-          fluxJ23(KS-1,i,j) = vel * MAPF(i,j,2) * fv
-          fv = val(KE-1,i,j) + wup * ( val(KE-1,i,j) - val(KE-2,i,j) )
-          vel = 0.5_RP * momz(KE-1,i,j) / DENS(KE,i,j)
-          flux(KE-1,i,j) = J33G * vel * fv ! k = KE
-          vel = ( cu1 * J23G(KE  ,i,j) * ( 0.5_RP * ( momy(KE,i,j)+momy(KE,i,j-1) ) ) &
-                + cu2 * J23G(KE-1,i,j) * ( 0.5_RP * ( momy(KE-1,i,j)+momy(KE-1,i,j-1) ) ) &
-                + cu3 * J23G(KE-2,i,j) * ( 0.5_RP * ( momy(KE-2,i,j)+momy(KE-2,i,j-1) ) ) ) &
-              / DENS(KE,i,j)
-          fluxJ23(KE-1,i,j) = vel * MAPF(i,j,2) * fv
-       else
-          flux   (KS-1,i,j) = 0.0_RP ! k = KS
-          flux   (KE-1,i,j) = 0.0_RP ! k = KE
-          fluxJ23(KS-1,i,j) = 0.0_RP
-          fluxJ23(KE-1,i,j) = 0.0_RP
-       end if
-       flux(KE  ,i,j) = 0.0_RP ! k = KE+1
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    end if
-
-    !$acc end data
-
-    !$omp end parallel
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxZJ_XYW_cd2
-
-
-
-  !-----------------------------------------------------------------------------
-  !> calculation X-flux at XYW
-  subroutine ATMOS_DYN_FVM_fluxX_XYW_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
-       num_diff,          &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: f2h1_UYZ_k, f2h2_UYZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_UYZ_k,f2h2_UYZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff) &
-    !$omp shared(CDZ)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, RMAPF, num_diff, CDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS-1, IIE
-    do k = KS, KE-1
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k  ,i,j) )
-       call CHECK( __LINE__, mom(k+1,i,j) )
-
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k,i+1,j) )
-
-#endif
-       f2h1_UYZ_k = F2H(k,I_UYZ)
-       f2h2_UYZ_k = 1.0_RP - f2h1_UYZ_k
-       vel = ( f2h1_UYZ_k * mom(k+1,i,j) &
-             + f2h2_UYZ_k * mom(k,i,j) ) &
-           / ( f2h1_UYZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i+1,j) ) &
-             + f2h2_UYZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i+1,j) ) )
-       flux(k,i,j) = GSQRT(k,i,j) * RMAPF(i,j,+2) * vel &
-                   * ( F2 * ( val(k,i+1,j)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS-1, IIE
-       flux(KE,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxX_XYW_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation Y-flux at XYW
-  subroutine ATMOS_DYN_FVM_fluxY_XYW_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
-       num_diff,          &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: f2h1_XVZ_k, f2h2_XVZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_XVZ_k,f2h2_XVZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff) &
-    !$omp shared(CDZ)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, RMAPF, num_diff, CDZ)
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS-1, JJE
-    do i = IIS, IIE
-    do k = KS, KE-1
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k  ,i,j) )
-       call CHECK( __LINE__, mom(k+1,i,j) )
-
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k,i,j+1) )
-
-#endif
-       f2h1_XVZ_k = F2H(k,I_XVZ)
-       f2h2_XVZ_k = 1.0_RP - f2h1_XVZ_k
-       vel = ( f2h1_XVZ_k * mom(k+1,i,j) &
-             + f2h2_XVZ_k * mom(k,i,j) ) &
-           / ( f2h1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-             + f2h2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       flux(k,i,j) = GSQRT(k,i,j) * RMAPF(i,j,+1) * vel &
-                   * ( F2 * ( val(k,i,j+1)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS-1, JJE
-    do i = IIS, IIE
-       flux(KE,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$acc end data
-
-    !$omp end parallel
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxY_XYW_cd2
-
-
-  !-----------------------------------------------------------------------------
-  !> calculation z-flux at UY
-  subroutine ATMOS_DYN_FVM_fluxZ_UYZ_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       GSQRT, J33G,       &
-       num_diff,          &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: f2h1_XYZ_k, f2h2_XYZ_k
-    real(RP) :: f2h1_UYZ_k, f2h2_UYZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_XYZ_k,f2h2_XYZ_k,f2h1_UYZ_k,f2h2_UYZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J33G,GSQRT,num_diff) &
-    !$omp shared(CDZ,TwoD)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ)
-
-
-    if ( TwoD ) then
-
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-    do k = KS, KE-1
-       i = IIS
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i,j) )
-
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k+1,i,j) )
-
-#endif
-       f2h1_XYZ_k = F2H(k,I_XYZ)
-       f2h2_XYZ_k = 1.0_RP - f2h1_XYZ_k
-       vel = ( mom(k,i,j) ) &
-           / ( f2h1_XYZ_k * DENS(k+1,i,j) &
-             + f2h2_XYZ_k * DENS(k,i,j) )
-       flux(k,i,j) = J33G * vel &
-                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-       i = IIS
-#ifdef DEBUG
-
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE,i,j) = 0.0_RP
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    else
-
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, KE-1
-#ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i,j) )
-       call CHECK( __LINE__, mom(k,i+1,j) )
-
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k+1,i,j) )
-
-#endif
-       f2h1_UYZ_k = F2H(k,I_UYZ)
-       f2h2_UYZ_k = 1.0_RP - f2h1_UYZ_k
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i+1,j) ) ) &
-           / ( f2h1_UYZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i+1,j) ) &
-             + f2h2_UYZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i+1,j) ) )
-       flux(k,i,j) = J33G * vel &
-                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    end if
-
-
-    !$acc end data
-
-    !$omp end parallel
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxZ_UYZ_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation J13-flux at UYZ
-  subroutine ATMOS_DYN_FVM_fluxJ13_UYZ_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       F2HW, J13G, RMAPF, &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: f2h1_UYZ_k, f2h2_UYZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_UYZ_k,f2h2_UYZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J13G,RMAPF) &
-    !$omp shared(F2HW,CDZ,TwoD)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, F2HW, J13G, RMAPF, CDZ)
-
-
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, KE-1
-       f2h1_UYZ_k = F2HW(k,i,j)
-       f2h2_UYZ_k = 1.0_RP - f2h1_UYZ_k
-       vel = ( f2h1_UYZ_k * mom(k+1,i,j) &
-             + f2h2_UYZ_k * mom(k,i,j) ) &
-           / ( f2h1_UYZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i+1,j) ) &
-             + f2h2_UYZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i+1,j) ) )
-       vel = vel * J13G(k,i,j)
-       flux(k,i,j) = vel * RMAPF(i,j,+2) &
-                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-
-
-    !$acc end data
-
-    !$omp end parallel
-    return
-  end subroutine ATMOS_DYN_FVM_fluxJ13_UYZ_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation J23-flux at UYZ
-  subroutine ATMOS_DYN_FVM_fluxJ23_UYZ_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       F2HW, J23G, RMAPF, &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: f2h1_XYZ_k, f2h2_XYZ_k
-    real(RP) :: f2h1_UYZ_k, f2h2_UYZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_XYZ_k,f2h2_XYZ_k,f2h1_UYZ_k,f2h2_UYZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J23G,RMAPF) &
-    !$omp shared(F2HW,CDZ,TwoD)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, F2HW, J23G, RMAPF, CDZ)
-
-
-    if ( TwoD ) then
-
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-    do k = KS, KE-1
-       i = IIS
-       f2h1_XYZ_k = F2HW(k,i,j)
-       f2h2_XYZ_k = 1.0_RP - f2h1_XYZ_k
-       vel = ( f2h1_XYZ_k * 0.5_RP * ( mom(k+1,i,j)+mom(k+1,i,j-1) ) &
-             + f2h2_XYZ_k * 0.5_RP * ( mom(k,i,j)+mom(k,i,j-1) ) ) &
-           / ( f2h1_XYZ_k * DENS(k+1,i,j) &
-             + f2h2_XYZ_k * DENS(k,i,j) )
-       vel = vel * J23G(k,i,j)
-       flux(k,i,j) = vel * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) )
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_
-    !$acc kernels async
-    do j = JJS, JJE
-       i = IIS
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    else
-
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, KE-1
-       f2h1_UYZ_k = F2HW(k,i,j)
-       f2h2_UYZ_k = 1.0_RP - f2h1_UYZ_k
-       vel = ( f2h1_UYZ_k * 0.25_RP * ( mom(k+1,i,j)+mom(k+1,i+1,j)+mom(k+1,i,j-1)+mom(k+1,i+1,j-1) ) &
-             + f2h2_UYZ_k * 0.25_RP * ( mom(k,i,j)+mom(k,i+1,j)+mom(k,i,j-1)+mom(k,i+1,j-1) ) ) &
-           / ( f2h1_UYZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i+1,j) ) &
-             + f2h2_UYZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i+1,j) ) )
-       vel = vel * J23G(k,i,j)
-       flux(k,i,j) = vel * RMAPF(i,j,+1) &
-                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-
-    end if
-
-
-    !$acc end data
-
-    !$omp end parallel
-    return
-  end subroutine ATMOS_DYN_FVM_fluxJ23_UYZ_cd2
-  !-----------------------------------------------------------------------------
-  !> calculation of the vertical flux at UYZ: the three parts with one face value
-  !!
-  !! The three parts of the vertical flux, those of ATMOS_DYN_FVM_fluxZ_UYZ_cd2 (flux),
-  !! ATMOS_DYN_FVM_fluxJ13_UYZ_cd2 (fluxJ13) and ATMOS_DYN_FVM_fluxJ23_UYZ_cd2 (fluxJ23), are computed
-  !! with one face value (issue #3754). With the central scheme the face value does not depend on the velocity,
-  !! so the parts are those of the separate routines, except for the rounding.
-  !! With TwoD, the part of J13G is not computed (fluxJ13 is not changed), and momx is not used;
-  !! the velocities are those of the separate routines in 2-D.
-  subroutine ATMOS_DYN_FVM_fluxZJ_UYZ_cd2( &
-       flux, fluxJ13, fluxJ23,   &
-       momz, momx, momy, val,    &
-       DENS, GSQRT, F2HW,        &
-       J33G, J13G, J23G, MAPF,   &
-       num_diff,                 &
-       CDZ, TwoD,                &
-       IIS, IIE, JJS, JJE        )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ13 (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ23 (KA,IA,JA)
-    real(RP), intent(in)  :: momz    (KA,IA,JA)
-    real(RP), intent(in)  :: momx    (KA,IA,JA)
-    real(RP), intent(in)  :: momy    (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1 (metric parts)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: MAPF    (   IA,JA,2) !< map factor
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vz, vx, vy ! velocities of the parts: J33G w, m_x J13G u, m_y J23G v
-    real(RP) :: dj         ! density of the metric parts
-    real(RP) :: fv         ! face value
-    real(RP) :: f2h1_UYZ_k, f2h2_UYZ_k
-    real(RP) :: f2h1_XYZ_k, f2h2_XYZ_k
-    real(RP) :: fjh1_UYZ_k, fjh2_UYZ_k
-    real(RP) :: fjh1_XYZ_k, fjh2_XYZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vz,vx,vy,dj,fv) &
-    !$omp private(f2h1_UYZ_k,f2h2_UYZ_k,f2h1_XYZ_k,f2h2_XYZ_k) &
-    !$omp private(fjh1_UYZ_k,fjh2_UYZ_k,fjh1_XYZ_k,fjh2_XYZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,momz,momx,momy,val,DENS,GSQRT,F2HW,J33G,J13G,J23G,MAPF,num_diff) &
-    !$omp shared(flux,fluxJ13,fluxJ23,CDZ,TwoD)
-
-    !$acc data copy(flux, fluxJ13, fluxJ23) &
-    !$acc      copyin(momz, momx, momy, val, DENS, GSQRT, F2HW, J13G, J23G, MAPF, num_diff, CDZ)
-
-    if ( .not. TwoD ) then
+    !$acc data copy(flux) copyin(mflx, val, num_diff, CDZ)
+    if ( FLAG_NUM_DIFF ) then
 
     !$omp do OMP_SCHEDULE_ collapse(2)
     !$acc parallel loop collapse(3) async
@@ -1395,46 +164,16 @@ contains
     do i = IIS, IIE
     do k = KS, max( KE-1, KS-1 )
 #ifdef DEBUG
-       call CHECK( __LINE__, momz(k,i,j) )
-       call CHECK( __LINE__, momz(k,i+1,j) )
-       call CHECK( __LINE__, momx(k+1,i,j) )
-       call CHECK( __LINE__, momx(k,i,j) )
-       call CHECK( __LINE__, momy(k+1,i,j) )
-       call CHECK( __LINE__, momy(k+1,i+1,j) )
-       call CHECK( __LINE__, momy(k+1,i,j-1) )
-       call CHECK( __LINE__, momy(k+1,i+1,j-1) )
-       call CHECK( __LINE__, momy(k,i,j) )
-       call CHECK( __LINE__, momy(k,i+1,j) )
-       call CHECK( __LINE__, momy(k,i,j-1) )
-       call CHECK( __LINE__, momy(k,i+1,j-1) )
+       call CHECK( __LINE__, mflx(k,i,j) )
+
        call CHECK( __LINE__, val(k,i,j) )
        call CHECK( __LINE__, val(k+1,i,j) )
+
 #endif
-       f2h1_UYZ_k = CDZ(k)*GSQRT(k,i,j)
-       f2h2_UYZ_k = CDZ(k+1)*GSQRT(k+1,i,j)
-       fjh1_UYZ_k = F2HW(k,i,j)
-       fjh2_UYZ_k = 1.0_RP - fjh1_UYZ_k
-       vz = ( 0.5_RP * ( momz(k,i,j)+momz(k,i+1,j) ) ) * ( f2h1_UYZ_k+f2h2_UYZ_k ) &
-                  / ( f2h1_UYZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i+1,j) ) &
-                    + f2h2_UYZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i+1,j) ) )
-       vz = J33G * vz
-       dj = ( fjh1_UYZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i+1,j) ) &
-                    + fjh2_UYZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i+1,j) ) )
-       vx = ( fjh1_UYZ_k * momx(k+1,i,j) &
-                    + fjh2_UYZ_k * momx(k,i,j) ) &
-          / dj
-       vx = vx * J13G(k,i,j)
-       vx = vx * MAPF(i,j,1)
-       vy = ( fjh1_UYZ_k * 0.25_RP * ( momy(k+1,i,j)+momy(k+1,i+1,j)+momy(k+1,i,j-1)+momy(k+1,i+1,j-1) ) &
-                    + fjh2_UYZ_k * 0.25_RP * ( momy(k,i,j)+momy(k,i+1,j)+momy(k,i,j-1)+momy(k,i+1,j-1) ) ) &
-          / dj
-       vy = vy * J23G(k,i,j)
-       vy = vy * MAPF(i,j,2)
-       fv = F2 * ( val(k+1,i,j)+val(k,i,j) )
-       flux(k,i,j) = vz * fv &
-                          + GSQRT(k,i,j) * num_diff(k,i,j)
-       fluxJ13(k,i,j) = vx * fv
-       fluxJ23(k,i,j) = vy * fv
+       vel = mflx(k,i,j)
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) ) &
+                   + num_diff(k,i,j)
     enddo
     enddo
     enddo
@@ -1448,23 +187,557 @@ contains
     !$acc loop independent collapse(2)
     do j = JJS, JJE
     do i = IIS, IIE
+       flux(KS-1,i,j) = 0.0_RP
+       flux(KE  ,i,j) = 0.0_RP
+    enddo
+    enddo
+    !$acc end kernels
+    !$omp end do nowait
+    else ! without the numerical diffusion
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop collapse(3) async
+    do j = JJS, JJE
+    do i = IIS, IIE
+    do k = KS, max( KE-1, KS-1 )
 #ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k+1,i,j) )
+
 #endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux   (KS-1,i,j) = 0.0_RP
-       fluxJ13(KS-1,i,j) = 0.0_RP
-       fluxJ23(KS-1,i,j) = 0.0_RP
-       flux   (KE,i,j) = 0.0_RP
-       fluxJ13(KE,i,j) = 0.0_RP
-       fluxJ23(KE,i,j) = 0.0_RP
+       vel = mflx(k,i,j)
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) )
+    enddo
+    enddo
+    enddo
+    !$omp end do nowait
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc kernels async
+    !$acc loop independent collapse(2)
+    do j = JJS, JJE
+    do i = IIS, IIE
+       flux(KS-1,i,j) = 0.0_RP
+       flux(KE  ,i,j) = 0.0_RP
+    enddo
+    enddo
+    !$acc end kernels
+    !$omp end do nowait
+    end if
+
+    !$acc end data
+
+    !$omp end parallel
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    return
+  end subroutine ATMOS_DYN_FVM_fluxMFZ_XYZ_cd2
+
+  !-----------------------------------------------------------------------------
+  !> calculation X-flux at XYZ
+  subroutine ATMOS_DYN_FVM_fluxMFX_XYZ_cd2( &
+       flux,              &
+       mflx, val,         &
+       num_diff,          &
+       CDZ,               &
+       IIS, IIE, JJS, JJE, &
+       FLAG_NUM_DIFF      )
+    implicit none
+
+    real(RP), intent(inout) :: flux    (KA,IA,JA)
+    real(RP), intent(in)  :: mflx    (KA,IA,JA)
+    real(RP), intent(in)  :: val     (KA,IA,JA)
+    real(RP), intent(in)  :: num_diff(KA,IA,JA)
+    real(RP), intent(in)  :: CDZ(KA)
+    integer,  intent(in)  :: IIS, IIE, JJS, JJE
+    logical,  intent(in)  :: FLAG_NUM_DIFF !< add num_diff (.false.: num_diff is not read)
+
+    real(RP) :: vel
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    if ( FLAG_NUM_DIFF ) then
+    !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
+    !$omp private(vel) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
+    !$acc parallel loop collapse(3) async
+    do j = JJS, JJE
+    do i = IIS-1, IIE
+    do k = KS, KE
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k,i+1,j) )
+
+#endif
+       vel = mflx(k,i,j)
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k,i+1,j)+val(k,i,j) ) ) &
+                   + num_diff(k,i,j)
+    enddo
+    enddo
+    enddo
+    else ! without the numerical diffusion
+    !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
+    !$omp private(vel) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux)
+    !$acc parallel loop collapse(3) async
+    do j = JJS, JJE
+    do i = IIS-1, IIE
+    do k = KS, KE
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k,i+1,j) )
+
+#endif
+       vel = mflx(k,i,j)
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k,i+1,j)+val(k,i,j) ) )
+    enddo
+    enddo
+    enddo
+    end if
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    return
+  end subroutine ATMOS_DYN_FVM_fluxMFX_XYZ_cd2
+
+  !-----------------------------------------------------------------------------
+  !> calculation Y-flux at XYZ
+  subroutine ATMOS_DYN_FVM_fluxMFY_XYZ_cd2( &
+       flux,              &
+       mflx, val,         &
+       num_diff,          &
+       CDZ,               &
+       IIS, IIE, JJS, JJE, &
+       FLAG_NUM_DIFF      )
+    implicit none
+
+    real(RP), intent(inout) :: flux    (KA,IA,JA)
+    real(RP), intent(in)  :: mflx    (KA,IA,JA)
+    real(RP), intent(in)  :: val     (KA,IA,JA)
+    real(RP), intent(in)  :: num_diff(KA,IA,JA)
+    real(RP), intent(in)  :: CDZ(KA)
+    integer,  intent(in)  :: IIS, IIE, JJS, JJE
+    logical,  intent(in)  :: FLAG_NUM_DIFF !< add num_diff (.false.: num_diff is not read)
+
+    real(RP) :: vel
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    if ( FLAG_NUM_DIFF ) then
+    !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
+    !$omp private(vel) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
+    !$acc parallel loop collapse(3) async
+    do j = JJS-1, JJE
+    do i = IIS, IIE
+    do k = KS, KE
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k,i,j+1) )
+
+#endif
+       vel = mflx(k,i,j)
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k,i,j+1)+val(k,i,j) ) ) &
+                   + num_diff(k,i,j)
+    enddo
+    enddo
+    enddo
+    else ! without the numerical diffusion
+    !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
+    !$omp private(vel) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux)
+    !$acc parallel loop collapse(3) async
+    do j = JJS-1, JJE
+    do i = IIS, IIE
+    do k = KS, KE
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k,i,j+1) )
+
+#endif
+       vel = mflx(k,i,j)
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k,i,j+1)+val(k,i,j) ) )
+    enddo
+    enddo
+    enddo
+    end if
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    return
+  end subroutine ATMOS_DYN_FVM_fluxMFY_XYZ_cd2
+
+
+  !-----------------------------------------------------------------------------
+  ! Momentum fluxes in the mass-flux form (issue #3869)
+  !
+  ! The fluxes of MOMZ (at XYW), MOMX (at UYZ) and MOMY (at XVZ) through the faces of their cells,
+  ! integrated over the faces [kg m/s2]: flux = mm * I[val] (+ num_diff), where
+  ! - mm [kg/s] is the mass flux through the face. A face of the cell of a momentum is made up of
+  !   two halves of faces of the two cells at XYZ that the cell of the momentum spans, so mm is the
+  !   plain mean of the mass fluxes through these two faces (also in z on a stretched grid: the faces
+  !   at the full levels are at the centres of the cells of MOMZ).
+  ! - I[val] is the velocity at the face, interpolated with the stencil and the order of the scheme (those of
+  !   the fluxes of the scalars at XYZ above, with the orders near KS and KE given in each routine); the upwind
+  !   schemes take the upwind side by the sign of mm.
+  ! The arguments:
+  ! - mflx: the mass flux through the faces of the cells at XYZ [kg/s]: X at UYZ (fluxMFX_*),
+  !   Y at XVZ (fluxMFY_*), or the total contravariant vertical mass flux Z at XYW (fluxMFZ_*),
+  !   including the parts of J13G and J23G. Z must be zero at KS-1 and KE (the boundary faces):
+  !   it is not checked, and Z(KS-1) and Z(KE) are read only by the fused OpenACC kernels, which do not use them.
+  ! - val: the velocity at the point of the momentum [m/s] (u at UYZ, v at XVZ, w at XYW).
+  ! - num_diff: the flux of the numerical diffusion integrated over the face [kg m/s2], added as is
+  !   (not multiplied by GSQRT), as in ATMOS_DYN_FVM_fluxMF[ZXY]_XYZ_<scheme> of the scalars. It is indexed by
+  !   the index of the loop (given in each routine) and not used by UD1. Each routine gives the factor with
+  !   which a num_diff ND of the momentum form (the flux per unit area divided by GSQRT, as in the
+  !   routines of the momentum form removed in issue #3869, at the same index) gives the same flux:
+  !   num_diff = ND * factor. The factors follow from the volumes of the cells of the momenta in the
+  !   dynamical cores (e.g. scale_atmos_dyn_tstep_short_fvm_hevi).
+  ! With val uniform (U) and num_diff = 0, every flux is U * mm (the weights of the interpolations sum to one),
+  ! so the convergence of the fluxes of a momentum is U times the mean of the convergences of the mass
+  ! fluxes of its two cells at XYZ: d(M u)/dt = U dM/dt for the mass M of the cell of the momentum.
+  ! The routines read mflx one point beyond the range of the faces in the direction of the
+  ! staggering of the momentum, and val over the stencils of the scheme.
+
+  !-----------------------------------------------------------------------------
+  !> vertical flux of MOMZ at XYZ in the mass-flux form (issue #3869)
+  !!
+  !! flux(k-1,i,j) is the flux through the face at the full level k (between the half levels k-1 and k),
+  !! with mm = 0.5 * ( mflx(k-1,i,j) + mflx(k,i,j) ), for k = KS to KE, i = IIS to IIE, j = JJS to JJE;
+  !! flux(KE,i,j) = 0. Neither val(KS-1) nor val(KE) (w at the boundary faces) is read: over topography
+  !! w at the surface is not zero (only the mass flux normal to it is).
+  !! At KS and KE (flux(KS-1) and flux(KE-1)), which are inside the domain, half a layer from the boundary
+  !! faces, mm is 0.5 * mflx(KS) and 0.5 * mflx(KE-1) (Z is zero at KS-1 and KE), and the face value is
+  !! extrapolated linearly from the two nearest half levels (val(KS) and val(KE-1) for UD1; see
+  !! bnd_face_weights); num_diff is not added there. Since these fluxes are not zero, the vertical advection
+  !! does not conserve the vertical sum of MOMZ exactly: it exchanges MOMZ with the half layers between KS and
+  !! the bottom boundary face and between KE and the top one, which are not in the cells of MOMZ.
+  !! When KMAX < 3, flux(KS-1:KE,i,j) = 0, and neither mflx nor val is read.
+  !! num_diff(k,i,j) is added to flux(k-1,i,j), for k = KS+1 to KE-1; the factor of a num_diff of the momentum
+  !! form is GSQRT(k,i,j,I_XYZ) * CDX(i) * CDY(j) / ( MAPF(i,j,1,I_XY) * MAPF(i,j,2,I_XY) ).
+  !! mflx and val are read at KS to KE-1.
+  !! CDZ is used for the face values at KS and KE; TwoD is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFZ_XYW_cd2( &
+       flux,              &
+       mflx, val,         &
+       num_diff,          &
+       CDZ, TwoD,         &
+       IIS, IIE, JJS, JJE )
+    implicit none
+
+    real(RP), intent(inout) :: flux    (KA,IA,JA)
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< total vertical mass flux at XYW [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< vertical velocity at XYW [m/s]
+    real(RP), intent(in)  :: num_diff(KA,IA,JA)
+    real(RP), intent(in)  :: CDZ     (KA)
+    logical,  intent(in)  :: TwoD
+    integer,  intent(in)  :: IIS, IIE, JJS, JJE
+
+    real(RP) :: vel
+    real(RP) :: wlo, wup ! weights of the extrapolation of the face values at KS and KE
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    if ( KE - KS < 2 ) then
+       ! KMAX < 3: all the fluxes are zero, and neither mflx nor val is read
+       !$acc data copy(flux)
+       !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
+       !$omp shared(JJS,JJE,IIS,IIE,KS,KE,flux)
+       !$acc parallel loop collapse(3) async
+       do j = JJS, JJE
+       do i = IIS, IIE
+       do k = KS-1, KE
+          flux(k,i,j) = 0.0_RP
+       enddo
+       enddo
+       enddo
+       !$acc end data
+       return
+    end if
+
+    call bnd_face_weights( CDZ, wlo, wup )
+
+    ! note than z-index is added by -1
+
+    !$omp parallel default(none) private(i,j,k,vel)  &
+    !$omp shared(wlo,wup) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
+
+    !$acc data copy(flux) copyin(mflx, val, num_diff, CDZ)
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop collapse(3) async
+    do j = JJS, JJE
+    do i = IIS, IIE
+    do k = KS+1, max( KE-1, KS )
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(k-1,i,j) )
+       call CHECK( __LINE__, mflx(k  ,i,j) )
+       call CHECK( __LINE__, val(k-1,i,j) )
+       call CHECK( __LINE__, val(k,i,j) )
+#endif
+       vel = ( 0.5_RP * ( mflx(k-1,i,j) &
+                        + mflx(k,i,j) ) )
+       flux(k-1,i,j) = vel &
+                   * ( F2 * ( val(k,i,j)+val(k-1,i,j) ) ) &
+                   + num_diff(k,i,j)
+    enddo
+    enddo
+    enddo
+    !$omp end do nowait
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc kernels async
+    !$acc loop independent collapse(2)
+    do j = JJS, JJE
+    do i = IIS, IIE
+       ! The fluxes at KS and KE (flux(KS-1), flux(KE-1)) are set at the end of this block.
+       ! k = KS and KE: the mass fluxes at the boundary faces are zero
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(KS  ,i,j) )
+       call CHECK( __LINE__, mflx(KE-1,i,j) )
+       call CHECK( __LINE__, val(KS  ,i,j) )
+       call CHECK( __LINE__, val(KS+1,i,j) )
+       call CHECK( __LINE__, val(KE-1,i,j) )
+       call CHECK( __LINE__, val(KE-2,i,j) )
+#endif
+       vel = 0.5_RP * mflx(KS,i,j)
+       flux(KS-1,i,j) = vel * ( val(KS,i,j) + wlo * ( val(KS,i,j) - val(KS+1,i,j) ) ) ! k = KS
+       vel = 0.5_RP * mflx(KE-1,i,j)
+       flux(KE-1,i,j) = vel * ( val(KE-1,i,j) + wup * ( val(KE-1,i,j) - val(KE-2,i,j) ) ) ! k = KE
+       flux(KE  ,i,j) = 0.0_RP ! k = KE+1
     enddo
     enddo
     !$acc end kernels
     !$omp end do nowait
 
-    else ! TwoD: without the part of J13G
+    !$acc end data
+
+    !$omp end parallel
+
+    return
+  end subroutine ATMOS_DYN_FVM_fluxMFZ_XYW_cd2
+
+
+  !-----------------------------------------------------------------------------
+  !> x-flux of MOMZ at UYW in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j) with mm = 0.5_RP * ( mflx(k,i,j)+mflx(k+1,i,j) ), for k = KS to KE-1,
+  !! i = IIS-1 to IIE, j = JJS to JJE; flux(KE,i,j) = 0.
+  !! mflx is read at KS to KE. num_diff(k,i,j) is added to flux(k,i,j); the factor of a num_diff of the
+  !! momentum form is GSQRT(k,i,j,I_UYW) * FDZ(k) * CDY(j).
+  !! Not to be called in 2-D (IA = 1): the loop starts at i = IIS-1.
+  !! CDZ and TwoD are not used.
+  subroutine ATMOS_DYN_FVM_fluxMFX_XYW_cd2( &
+       flux,              &
+       mflx, val,         &
+       num_diff,          &
+       CDZ, TwoD,         &
+       IIS, IIE, JJS, JJE )
+    implicit none
+
+    real(RP), intent(inout) :: flux    (KA,IA,JA)
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux X at UYZ [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< vertical velocity at XYW [m/s]
+    real(RP), intent(in)  :: num_diff(KA,IA,JA)
+    real(RP), intent(in)  :: CDZ     (KA)
+    logical,  intent(in)  :: TwoD
+    integer,  intent(in)  :: IIS, IIE, JJS, JJE
+
+    real(RP) :: vel
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    !$omp parallel default(none) private(i,j,k,vel) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
+
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop collapse(3) async
+    do j = JJS, JJE
+    do i = IIS-1, IIE
+    do k = KS, KE-1
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k+1,i,j) )
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k,i+1,j) )
+#endif
+       vel = 0.5_RP * ( mflx(k,i,j)+mflx(k+1,i,j) )
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k,i+1,j)+val(k,i,j) ) ) &
+                   + num_diff(k,i,j)
+    enddo
+    enddo
+    enddo
+    !$omp end do nowait
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc kernels async
+    !$acc loop independent collapse(2)
+    do j = JJS, JJE
+    do i = IIS-1, IIE
+       flux(KE,i,j) = 0.0_RP
+    enddo
+    enddo
+    !$acc end kernels
+    !$omp end do nowait
+
+    !$acc end data
+
+    !$omp end parallel
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    return
+  end subroutine ATMOS_DYN_FVM_fluxMFX_XYW_cd2
+
+
+  !-----------------------------------------------------------------------------
+  !> y-flux of MOMZ at XVW in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j) with mm = 0.5_RP * ( mflx(k,i,j)+mflx(k+1,i,j) ), for k = KS to KE-1,
+  !! i = IIS to IIE, j = JJS-1 to JJE; flux(KE,i,j) = 0.
+  !! mflx is read at KS to KE. num_diff(k,i,j) is added to flux(k,i,j); the factor of a num_diff of the
+  !! momentum form is GSQRT(k,i,j,I_XVW) * FDZ(k) * CDX(i).
+  !! CDZ and TwoD are not used.
+  subroutine ATMOS_DYN_FVM_fluxMFY_XYW_cd2( &
+       flux,              &
+       mflx, val,         &
+       num_diff,          &
+       CDZ, TwoD,         &
+       IIS, IIE, JJS, JJE )
+    implicit none
+
+    real(RP), intent(inout) :: flux    (KA,IA,JA)
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux Y at XVZ [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< vertical velocity at XYW [m/s]
+    real(RP), intent(in)  :: num_diff(KA,IA,JA)
+    real(RP), intent(in)  :: CDZ     (KA)
+    logical,  intent(in)  :: TwoD
+    integer,  intent(in)  :: IIS, IIE, JJS, JJE
+
+    real(RP) :: vel
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    !$omp parallel default(none) private(i,j,k,vel) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
+
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop collapse(3) async
+    do j = JJS-1, JJE
+    do i = IIS, IIE
+    do k = KS, KE-1
+#ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k+1,i,j) )
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k,i,j+1) )
+#endif
+       vel = 0.5_RP * ( mflx(k,i,j)+mflx(k+1,i,j) )
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k,i,j+1)+val(k,i,j) ) ) &
+                   + num_diff(k,i,j)
+    enddo
+    enddo
+    enddo
+    !$omp end do nowait
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc kernels async
+    !$acc loop independent collapse(2)
+    do j = JJS-1, JJE
+    do i = IIS, IIE
+       flux(KE,i,j) = 0.0_RP
+    enddo
+    enddo
+    !$acc end kernels
+    !$omp end do nowait
+
+    !$acc end data
+
+    !$omp end parallel
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    return
+  end subroutine ATMOS_DYN_FVM_fluxMFY_XYW_cd2
+
+
+  !-----------------------------------------------------------------------------
+  !> vertical flux of MOMX at UYW in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j) with mm = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i+1,j) ) ),
+  !! for k = KS to KE-1, i = IIS to IIE, j = JJS to JJE; flux(KS-1,i,j) = flux(KE,i,j) = 0.
+  !! With TwoD, mm = mflx(k,i,j).
+  !! The orders at the levels are those of ATMOS_DYN_FVM_fluxMFZ_XYZ_cd2 (reduced near KS and KE), and val is used at KS to KE only.
+  !! mflx is read at KS to KE-1 (Z is zero at KS-1 and KE). num_diff(k,i,j) is added to flux(k,i,j);
+  !! the factor of a num_diff of the momentum form is GSQRT(k,i,j,I_UYW) * FDX(i) * CDY(j) / ( MAPF(i,j,1,I_UY) * MAPF(i,j,2,I_UY) ).
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFZ_UYZ_cd2( &
+       flux,              &
+       mflx, val,         &
+       num_diff,          &
+       CDZ, TwoD,         &
+       IIS, IIE, JJS, JJE )
+    implicit none
+
+    real(RP), intent(inout) :: flux    (KA,IA,JA)
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< total vertical mass flux at XYW [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at UYZ [m/s]
+    real(RP), intent(in)  :: num_diff(KA,IA,JA)
+    real(RP), intent(in)  :: CDZ     (KA)
+    logical,  intent(in)  :: TwoD
+    integer,  intent(in)  :: IIS, IIE, JJS, JJE
+
+    real(RP) :: vel
+    integer  :: k, i, j
+    !---------------------------------------------------------------------------
+
+    !$omp parallel default(none) private(i,j,k,vel) &
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff) &
+    !$omp shared(TwoD)
+
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
+
+    if ( TwoD ) then
 
     !$omp do OMP_SCHEDULE_
     !$acc kernels async
@@ -1473,33 +746,14 @@ contains
     do k = KS, max( KE-1, KS-1 )
        i = IIS
 #ifdef DEBUG
-       call CHECK( __LINE__, momz(k,i,j) )
-       call CHECK( __LINE__, momy(k+1,i,j) )
-       call CHECK( __LINE__, momy(k+1,i,j-1) )
-       call CHECK( __LINE__, momy(k,i,j) )
-       call CHECK( __LINE__, momy(k,i,j-1) )
+       call CHECK( __LINE__, mflx(k,i,j) )
        call CHECK( __LINE__, val(k,i,j) )
        call CHECK( __LINE__, val(k+1,i,j) )
 #endif
-       f2h1_XYZ_k = CDZ(k)*GSQRT(k,i,j)
-       f2h2_XYZ_k = CDZ(k+1)*GSQRT(k+1,i,j)
-       fjh1_XYZ_k = F2HW(k,i,j)
-       fjh2_XYZ_k = 1.0_RP - fjh1_XYZ_k
-       vz = ( momz(k,i,j) ) * ( f2h1_XYZ_k+f2h2_XYZ_k ) &
-                  / ( f2h1_XYZ_k * DENS(k+1,i,j) &
-                    + f2h2_XYZ_k * DENS(k,i,j) )
-       vz = J33G * vz
-       dj = ( fjh1_XYZ_k * DENS(k+1,i,j) &
-                    + fjh2_XYZ_k * DENS(k,i,j) )
-       vy = ( fjh1_XYZ_k * 0.5_RP * ( momy(k+1,i,j)+momy(k+1,i,j-1) ) &
-                    + fjh2_XYZ_k * 0.5_RP * ( momy(k,i,j)+momy(k,i,j-1) ) ) &
-          / dj
-       vy = vy * J23G(k,i,j)
-       vy = vy * MAPF(i,j,2)
-       fv = F2 * ( val(k+1,i,j)+val(k,i,j) )
-       flux(k,i,j) = vz * fv &
-                          + GSQRT(k,i,j) * num_diff(k,i,j)
-       fluxJ23(k,i,j) = vy * fv
+       vel = ( mflx(k,i,j) )
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) ) &
+                   + num_diff(k,i,j)
     enddo
     enddo
     !$acc end kernels
@@ -1513,15 +767,45 @@ contains
     !$acc loop independent private(i)
     do j = JJS, JJE
        i = IIS
+       flux(KS-1,i,j) = 0.0_RP
+       flux(KE,i,j) = 0.0_RP
+    enddo
+    !$acc end kernels
+    !$omp end do nowait
+
+    else
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc parallel loop collapse(3) async
+    do j = JJS, JJE
+    do i = IIS, IIE
+    do k = KS, max( KE-1, KS-1 )
 #ifdef DEBUG
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k,i+1,j) )
+       call CHECK( __LINE__, val(k,i,j) )
+       call CHECK( __LINE__, val(k+1,i,j) )
 #endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux   (KS-1,i,j) = 0.0_RP
-       fluxJ23(KS-1,i,j) = 0.0_RP
-       flux   (KE,i,j) = 0.0_RP
-       fluxJ23(KE,i,j) = 0.0_RP
+       vel = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i+1,j) ) )
+       flux(k,i,j) = vel &
+                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) ) &
+                   + num_diff(k,i,j)
+    enddo
+    enddo
+    enddo
+    !$omp end do nowait
+#ifdef DEBUG
+    k = IUNDEF; i = IUNDEF; j = IUNDEF
+#endif
+
+    !$omp do OMP_SCHEDULE_ collapse(2)
+    !$acc kernels async
+    !$acc loop independent collapse(2)
+    do j = JJS, JJE
+    do i = IIS, IIE
+       flux(KS-1,i,j) = 0.0_RP
+       flux(KE,i,j) = 0.0_RP
+    enddo
     enddo
     !$acc end kernels
     !$omp end do nowait
@@ -1536,25 +820,29 @@ contains
 #endif
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxZJ_UYZ_cd2
+  end subroutine ATMOS_DYN_FVM_fluxMFZ_UYZ_cd2
+
 
   !-----------------------------------------------------------------------------
-  !> calculation X-flux at UY
-  subroutine ATMOS_DYN_FVM_fluxX_UYZ_cd2( &
+  !> x-flux of MOMX at XYZ in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i-1,j) is the flux through the face at XYZ (k,i,j), with mm = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i-1,j) ) ),
+  !! for k = KS to KE, i = IIS to IIE+1, j = JJS to JJE (flux is written at i = IIS-1 to IIE).
+  !! Not to be called in 2-D (IA = 1).
+  !! num_diff(k,i,j) is added to the flux of the loop index (k,i,j); the factor of a num_diff of the
+  !! momentum form is GSQRT(k,i,j,I_XYZ) * CDZ(k) * CDY(j).
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFX_UYZ_cd2( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux X at UYZ [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at UYZ [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
@@ -1563,31 +851,27 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
-
     ! note that x-index is added by -1
 
-
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE
     do i = IIS, IIE+1
     do k = KS, KE
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i  ,j) )
-       call CHECK( __LINE__, mom(k,i-1,j) )
-
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k,i-1,j) )
        call CHECK( __LINE__, val(k,i-1,j) )
        call CHECK( __LINE__, val(k,i,j) )
-
 #endif
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i-1,j) ) ) &
-           / ( DENS(k,i,j) )
-       flux(k,i-1,j) = GSQRT(k,i,j) * RMAPF(i,j,+2) * vel &
+       vel = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i-1,j) ) )
+       flux(k,i-1,j) = vel &
                    * ( F2 * ( val(k,i,j)+val(k,i-1,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
+                   + num_diff(k,i,j)
     enddo
     enddo
     enddo
@@ -1595,28 +879,32 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-
+    !$acc end data
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxX_UYZ_cd2
+  end subroutine ATMOS_DYN_FVM_fluxMFX_UYZ_cd2
+
 
   !-----------------------------------------------------------------------------
-  !> calculation Y-flux at UY
-  subroutine ATMOS_DYN_FVM_fluxY_UYZ_cd2( &
+  !> y-flux of MOMX at UVZ in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j) is the flux through the face at UVZ (k,i,j), with mm = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i+1,j) ) ),
+  !! for k = KS to KE, i = IIS to IIE, j = JJS-1 to JJE.
+  !! With TwoD, mm = ( mflx(k,i,j) ).
+  !! num_diff(k,i,j) is added to the flux of the loop index (k,i,j); the factor of a num_diff of the
+  !! momentum form is GSQRT(k,i,j,I_UVZ) * CDZ(k) * FDX(i).
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFY_UYZ_cd2( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux Y at XVZ [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at UYZ [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
@@ -1626,29 +914,27 @@ contains
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
-
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
     if ( TwoD ) then
 
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff,TwoD)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
     !$acc kernels async
+    !$acc loop independent collapse(2) private(i)
     do j = JJS-1, JJE
     do k = KS, KE
        i = IIS
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i  ,j) )
-
+       call CHECK( __LINE__, mflx(k,i,j) )
        call CHECK( __LINE__, val(k,i,j) )
        call CHECK( __LINE__, val(k,i,j+1) )
-
 #endif
-       vel = ( mom(k,i,j) ) &
-           / ( 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       flux(k,i,j) = GSQRT(k,i,j) * RMAPF(i,j,+1) * vel &
+       vel = ( mflx(k,i,j) )
+       flux(k,i,j) = vel &
                    * ( F2 * ( val(k,i,j+1)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
+                   + num_diff(k,i,j)
     enddo
     enddo
     !$acc end kernels
@@ -1658,27 +944,23 @@ contains
 
     else
 
-
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
     !$acc parallel loop collapse(3) async
     do j = JJS-1, JJE
     do i = IIS, IIE
     do k = KS, KE
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i  ,j) )
-       call CHECK( __LINE__, mom(k,i-1,j) )
-
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k,i+1,j) )
        call CHECK( __LINE__, val(k,i,j) )
        call CHECK( __LINE__, val(k,i,j+1) )
-
 #endif
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i+1,j) ) ) &
-           / ( 0.25_RP * ( DENS(k,i,j)+DENS(k,i+1,j)+DENS(k,i,j+1)+DENS(k,i+1,j+1) ) )
-       flux(k,i,j) = GSQRT(k,i,j) * RMAPF(i,j,+1) * vel &
+       vel = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i+1,j) ) )
+       flux(k,i,j) = vel &
                    * ( F2 * ( val(k,i,j+1)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
+                   + num_diff(k,i,j)
     enddo
     enddo
     enddo
@@ -1686,71 +968,64 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-
     end if
 
+    !$acc end data
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxY_UYZ_cd2
-
+  end subroutine ATMOS_DYN_FVM_fluxMFY_UYZ_cd2
 
 
   !-----------------------------------------------------------------------------
-  !> calculation z-flux at XV
-  subroutine ATMOS_DYN_FVM_fluxZ_XVZ_cd2( &
+  !> vertical flux of MOMY at XVW in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j) with mm = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i,j+1) ) ),
+  !! for k = KS to KE-1, i = IIS to IIE, j = JJS to JJE; flux(KS-1,i,j) = flux(KE,i,j) = 0.
+  !! The orders at the levels are those of ATMOS_DYN_FVM_fluxMFZ_XYZ_cd2 (reduced near KS and KE), and val is used at KS to KE only.
+  !! mflx is read at KS to KE-1 (Z is zero at KS-1 and KE). num_diff(k,i,j) is added to flux(k,i,j);
+  !! the factor of a num_diff of the momentum form is GSQRT(k,i,j,I_XVW) * CDX(i) * FDY(j) / ( MAPF(i,j,1,I_XV) * MAPF(i,j,2,I_XV) ).
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFZ_XVZ_cd2( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, J33G,       &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: J33G
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< total vertical mass flux at XYW [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at XVZ [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
     integer,  intent(in)  :: IIS, IIE, JJS, JJE
 
     real(RP) :: vel
-    real(RP) :: f2h1_XVZ_k, f2h2_XVZ_k
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
     !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_XVZ_k,f2h2_XVZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J33G,GSQRT,num_diff) &
-    !$omp shared(CDZ,TwoD)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff) &
+    !$omp shared(TwoD)
 
-    !$acc data copy(flux) copyin(mom, val, DENS, GSQRT, num_diff, CDZ)
-
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
     !$omp do OMP_SCHEDULE_ collapse(2)
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE
     do i = IIS, IIE
-    do k = KS, KE-1
+    do k = KS, max( KE-1, KS-1 )
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i,j) )
-       call CHECK( __LINE__, mom(k,i,j+1) )
-
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k,i,j+1) )
        call CHECK( __LINE__, val(k,i,j) )
        call CHECK( __LINE__, val(k+1,i,j) )
-
 #endif
-       f2h1_XVZ_k = F2H(k,I_XVZ)
-       f2h2_XVZ_k = 1.0_RP - f2h1_XVZ_k
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i,j+1) ) ) &
-           / ( f2h1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-             + f2h2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       flux(k,i,j) = J33G * vel &
+       vel = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i,j+1) ) )
+       flux(k,i,j) = vel &
                    * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
+                   + num_diff(k,i,j)
     enddo
     enddo
     enddo
@@ -1761,23 +1036,16 @@ contains
 
     !$omp do OMP_SCHEDULE_ collapse(2)
     !$acc kernels async
+    !$acc loop independent collapse(2)
     do j = JJS, JJE
     do i = IIS, IIE
-#ifdef DEBUG
-
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
        flux(KS-1,i,j) = 0.0_RP
-
        flux(KE,i,j) = 0.0_RP
     enddo
     enddo
     !$acc end kernels
     !$omp end do nowait
 
-
     !$acc end data
 
     !$omp end parallel
@@ -1786,382 +1054,29 @@ contains
 #endif
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxZ_XVZ_cd2
+  end subroutine ATMOS_DYN_FVM_fluxMFZ_XVZ_cd2
+
 
   !-----------------------------------------------------------------------------
-  !> calculation J13-flux at XVZ
-  subroutine ATMOS_DYN_FVM_fluxJ13_XVZ_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       F2HW, J13G, RMAPF, &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: f2h1_XVZ_k, f2h2_XVZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_XVZ_k,f2h2_XVZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J13G,RMAPF) &
-    !$omp shared(F2HW,CDZ,TwoD)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, F2HW, J13G, RMAPF, CDZ)
-
-
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, KE-1
-       f2h1_XVZ_k = F2HW(k,i,j)
-       f2h2_XVZ_k = 1.0_RP - f2h1_XVZ_k
-       vel = ( f2h1_XVZ_k * 0.25_RP * ( mom(k+1,i,j)+mom(k+1,i-1,j)+mom(k+1,i,j+1)+mom(k+1,i-1,j+1) ) &
-             + f2h2_XVZ_k * 0.25_RP * ( mom(k,i,j)+mom(k,i-1,j)+mom(k,i,j+1)+mom(k,i-1,j+1) ) ) &
-           / ( f2h1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-             + f2h2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       vel = vel * J13G(k,i,j)
-       flux(k,i,j) = vel * RMAPF(i,j,+2) &
-                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-
-
-    !$acc end data
-
-    !$omp end parallel
-    return
-  end subroutine ATMOS_DYN_FVM_fluxJ13_XVZ_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation J23-flux at XVZ
-  subroutine ATMOS_DYN_FVM_fluxJ23_XVZ_cd2( &
-       flux,              &
-       mom, val, DENS,    &
-       F2HW, J23G, RMAPF, &
-       CDZ, TwoD,         &
-       IIS, IIE, JJS, JJE )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vel
-    real(RP) :: f2h1_XVZ_k, f2h2_XVZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vel) &
-    !$omp private(f2h1_XVZ_k,f2h2_XVZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,J23G,RMAPF) &
-    !$omp shared(F2HW,CDZ,TwoD)
-
-    !$acc data copy(flux) copyin(mom, val, DENS, F2HW, J23G, RMAPF, CDZ)
-
-
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, KE-1
-       f2h1_XVZ_k = F2HW(k,i,j)
-       f2h2_XVZ_k = 1.0_RP - f2h1_XVZ_k
-       vel = ( f2h1_XVZ_k * mom(k+1,i,j) &
-             + f2h2_XVZ_k * mom(k,i,j) ) &
-           / ( f2h1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-             + f2h2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       vel = vel * J23G(k,i,j)
-       flux(k,i,j) = vel * RMAPF(i,j,+1) &
-                   * ( F2 * ( val(k+1,i,j)+val(k,i,j) ) )
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    do j = JJS, JJE
-    do i = IIS, IIE
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux(KS-1,i,j) = 0.0_RP
-
-       flux(KE  ,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-
-
-    !$acc end data
-
-    !$omp end parallel
-    return
-  end subroutine ATMOS_DYN_FVM_fluxJ23_XVZ_cd2
-  !-----------------------------------------------------------------------------
-  !> calculation of the vertical flux at XVZ: the three parts with one face value
+  !> x-flux of MOMY at UVZ in the mass-flux form (issue #3869)
   !!
-  !! The three parts of the vertical flux, those of ATMOS_DYN_FVM_fluxZ_XVZ_cd2 (flux),
-  !! ATMOS_DYN_FVM_fluxJ13_XVZ_cd2 (fluxJ13) and ATMOS_DYN_FVM_fluxJ23_XVZ_cd2 (fluxJ23), are computed
-  !! with one face value (issue #3754). With the central scheme the face value does not depend on the velocity,
-  !! so the parts are those of the separate routines, except for the rounding.
-  !! With TwoD, the part of J13G is not computed (fluxJ13 is not changed), and momx is not used.
-  subroutine ATMOS_DYN_FVM_fluxZJ_XVZ_cd2( &
-       flux, fluxJ13, fluxJ23,   &
-       momz, momx, momy, val,    &
-       DENS, GSQRT, F2HW,        &
-       J33G, J13G, J23G, MAPF,   &
-       num_diff,                 &
-       CDZ, TwoD,                &
-       IIS, IIE, JJS, JJE        )
-    implicit none
-
-    real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ13 (KA,IA,JA)
-    real(RP), intent(inout) :: fluxJ23 (KA,IA,JA)
-    real(RP), intent(in)  :: momz    (KA,IA,JA)
-    real(RP), intent(in)  :: momx    (KA,IA,JA)
-    real(RP), intent(in)  :: momy    (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: F2HW    (KA,IA,JA) !< F2H weight of the full level k+1 (metric parts)
-    real(RP), intent(in)  :: J33G
-    real(RP), intent(in)  :: J13G    (KA,IA,JA)
-    real(RP), intent(in)  :: J23G    (KA,IA,JA)
-    real(RP), intent(in)  :: MAPF    (   IA,JA,2) !< map factor
-    real(RP), intent(in)  :: num_diff(KA,IA,JA)
-    real(RP), intent(in)  :: CDZ     (KA)
-    logical,  intent(in)  :: TwoD
-    integer,  intent(in)  :: IIS, IIE, JJS, JJE
-
-    real(RP) :: vz, vx, vy ! velocities of the parts: J33G w, m_x J13G u, m_y J23G v
-    real(RP) :: dj         ! density of the metric parts
-    real(RP) :: fv         ! face value
-    real(RP) :: f2h1_XVZ_k, f2h2_XVZ_k
-    real(RP) :: fjh1_XVZ_k, fjh2_XVZ_k
-    integer  :: k, i, j
-    !---------------------------------------------------------------------------
-
-    !$omp parallel default(none) private(i,j,k,vz,vx,vy,dj,fv) &
-    !$omp private(f2h1_XVZ_k,f2h2_XVZ_k) &
-    !$omp private(fjh1_XVZ_k,fjh2_XVZ_k) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,momz,momx,momy,val,DENS,GSQRT,F2HW,J33G,J13G,J23G,MAPF,num_diff) &
-    !$omp shared(flux,fluxJ13,fluxJ23,CDZ,TwoD)
-
-    !$acc data copy(flux, fluxJ13, fluxJ23) &
-    !$acc      copyin(momz, momx, momy, val, DENS, GSQRT, F2HW, J13G, J23G, MAPF, num_diff, CDZ)
-
-    if ( .not. TwoD ) then
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, max( KE-1, KS-1 )
-#ifdef DEBUG
-       call CHECK( __LINE__, momz(k,i,j) )
-       call CHECK( __LINE__, momz(k,i,j+1) )
-       call CHECK( __LINE__, momx(k+1,i,j) )
-       call CHECK( __LINE__, momx(k+1,i-1,j) )
-       call CHECK( __LINE__, momx(k+1,i,j+1) )
-       call CHECK( __LINE__, momx(k+1,i-1,j+1) )
-       call CHECK( __LINE__, momx(k,i,j) )
-       call CHECK( __LINE__, momx(k,i-1,j) )
-       call CHECK( __LINE__, momx(k,i,j+1) )
-       call CHECK( __LINE__, momx(k,i-1,j+1) )
-       call CHECK( __LINE__, momy(k+1,i,j) )
-       call CHECK( __LINE__, momy(k,i,j) )
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k+1,i,j) )
-#endif
-       f2h1_XVZ_k = CDZ(k)*GSQRT(k,i,j)
-       f2h2_XVZ_k = CDZ(k+1)*GSQRT(k+1,i,j)
-       fjh1_XVZ_k = F2HW(k,i,j)
-       fjh2_XVZ_k = 1.0_RP - fjh1_XVZ_k
-       vz = ( 0.5_RP * ( momz(k,i,j)+momz(k,i,j+1) ) ) * ( f2h1_XVZ_k+f2h2_XVZ_k ) &
-                  / ( f2h1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-                    + f2h2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       vz = J33G * vz
-       dj = ( fjh1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-                    + fjh2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       vx = ( fjh1_XVZ_k * 0.25_RP * ( momx(k+1,i,j)+momx(k+1,i-1,j)+momx(k+1,i,j+1)+momx(k+1,i-1,j+1) ) &
-                    + fjh2_XVZ_k * 0.25_RP * ( momx(k,i,j)+momx(k,i-1,j)+momx(k,i,j+1)+momx(k,i-1,j+1) ) ) &
-          / dj
-       vx = vx * J13G(k,i,j)
-       vx = vx * MAPF(i,j,1)
-       vy = ( fjh1_XVZ_k * momy(k+1,i,j) &
-                    + fjh2_XVZ_k * momy(k,i,j) ) &
-          / dj
-       vy = vy * J23G(k,i,j)
-       vy = vy * MAPF(i,j,2)
-       fv = F2 * ( val(k+1,i,j)+val(k,i,j) )
-       flux(k,i,j) = vz * fv &
-                          + GSQRT(k,i,j) * num_diff(k,i,j)
-       fluxJ13(k,i,j) = vx * fv
-       fluxJ23(k,i,j) = vy * fv
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    !$acc loop independent collapse(2)
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux   (KS-1,i,j) = 0.0_RP
-       fluxJ13(KS-1,i,j) = 0.0_RP
-       fluxJ23(KS-1,i,j) = 0.0_RP
-       flux   (KE,i,j) = 0.0_RP
-       fluxJ13(KE,i,j) = 0.0_RP
-       fluxJ23(KE,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    else ! TwoD: without the part of J13G
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc parallel loop collapse(3) async
-    do j = JJS, JJE
-    do i = IIS, IIE
-    do k = KS, max( KE-1, KS-1 )
-#ifdef DEBUG
-       call CHECK( __LINE__, momz(k,i,j) )
-       call CHECK( __LINE__, momz(k,i,j+1) )
-       call CHECK( __LINE__, momy(k+1,i,j) )
-       call CHECK( __LINE__, momy(k,i,j) )
-       call CHECK( __LINE__, val(k,i,j) )
-       call CHECK( __LINE__, val(k+1,i,j) )
-#endif
-       f2h1_XVZ_k = CDZ(k)*GSQRT(k,i,j)
-       f2h2_XVZ_k = CDZ(k+1)*GSQRT(k+1,i,j)
-       fjh1_XVZ_k = F2HW(k,i,j)
-       fjh2_XVZ_k = 1.0_RP - fjh1_XVZ_k
-       vz = ( 0.5_RP * ( momz(k,i,j)+momz(k,i,j+1) ) ) * ( f2h1_XVZ_k+f2h2_XVZ_k ) &
-                  / ( f2h1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-                    + f2h2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       vz = J33G * vz
-       dj = ( fjh1_XVZ_k * 0.5_RP * ( DENS(k+1,i,j)+DENS(k+1,i,j+1) ) &
-                    + fjh2_XVZ_k * 0.5_RP * ( DENS(k,i,j)+DENS(k,i,j+1) ) )
-       vy = ( fjh1_XVZ_k * momy(k+1,i,j) &
-                    + fjh2_XVZ_k * momy(k,i,j) ) &
-          / dj
-       vy = vy * J23G(k,i,j)
-       vy = vy * MAPF(i,j,2)
-       fv = F2 * ( val(k+1,i,j)+val(k,i,j) )
-       flux(k,i,j) = vz * fv &
-                          + GSQRT(k,i,j) * num_diff(k,i,j)
-       fluxJ23(k,i,j) = vy * fv
-    enddo
-    enddo
-    enddo
-    !$omp end do nowait
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    !$omp do OMP_SCHEDULE_ collapse(2)
-    !$acc kernels async
-    !$acc loop independent collapse(2)
-    do j = JJS, JJE
-    do i = IIS, IIE
-#ifdef DEBUG
-#endif
-       ! The boundary condition is qflx_hi + qflxJ13 + qfluxJ23 = 0 at KS-1.
-       ! The flux at KS-1 can be non-zero.
-       ! To reduce calculations, all the fluxes are set to zero.
-       flux   (KS-1,i,j) = 0.0_RP
-       fluxJ23(KS-1,i,j) = 0.0_RP
-       flux   (KE,i,j) = 0.0_RP
-       fluxJ23(KE,i,j) = 0.0_RP
-    enddo
-    enddo
-    !$acc end kernels
-    !$omp end do nowait
-
-    end if
-
-    !$acc end data
-
-    !$omp end parallel
-#ifdef DEBUG
-    k = IUNDEF; i = IUNDEF; j = IUNDEF
-#endif
-
-    return
-  end subroutine ATMOS_DYN_FVM_fluxZJ_XVZ_cd2
-
-  !-----------------------------------------------------------------------------
-  !> calculation X-flux at XV
-  subroutine ATMOS_DYN_FVM_fluxX_XVZ_cd2( &
+  !! flux(k,i,j) is the flux through the face at UVZ (k,i,j), with mm = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i,j+1) ) ),
+  !! for k = KS to KE, i = IIS-1 to IIE, j = JJS to JJE.
+  !! Not to be called in 2-D (IA = 1).
+  !! num_diff(k,i,j) is added to the flux of the loop index (k,i,j); the factor of a num_diff of the
+  !! momentum form is GSQRT(k,i,j,I_UVZ) * CDZ(k) * FDY(j).
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFX_XVZ_cd2( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux X at UYZ [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at XVZ [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
@@ -2171,28 +1086,25 @@ contains
     integer  :: k, i, j
     !---------------------------------------------------------------------------
 
-
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE
     do i = IIS-1, IIE
     do k = KS, KE
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i  ,j) )
-       call CHECK( __LINE__, mom(k,i,j-1) )
-
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k,i,j+1) )
        call CHECK( __LINE__, val(k,i,j) )
        call CHECK( __LINE__, val(k,i+1,j) )
-
 #endif
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i,j+1) ) ) &
-           / ( 0.25_RP * ( DENS(k,i,j)+DENS(k,i+1,j)+DENS(k,i,j+1)+DENS(k,i+1,j+1) ) )
-       flux(k,i,j) = GSQRT(k,i,j) * RMAPF(i,j,+2) * vel &
+       vel = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i,j+1) ) )
+       flux(k,i,j) = vel &
                    * ( F2 * ( val(k,i+1,j)+val(k,i,j) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
+                   + num_diff(k,i,j)
     enddo
     enddo
     enddo
@@ -2200,28 +1112,31 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-
+    !$acc end data
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxX_XVZ_cd2
+  end subroutine ATMOS_DYN_FVM_fluxMFX_XVZ_cd2
+
 
   !-----------------------------------------------------------------------------
-  !> calculation Y-flux at XV
-  subroutine ATMOS_DYN_FVM_fluxY_XVZ_cd2( &
+  !> y-flux of MOMY at XYZ in the mass-flux form (issue #3869)
+  !!
+  !! flux(k,i,j-1) is the flux through the face at XYZ (k,i,j), with mm = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i,j-1) ) ),
+  !! for k = KS to KE, i = IIS to IIE, j = JJS to JJE+1 (flux is written at j = JJS-1 to JJE).
+  !! num_diff(k,i,j) is added to the flux of the loop index (k,i,j); the factor of a num_diff of the
+  !! momentum form is GSQRT(k,i,j,I_XYZ) * CDZ(k) * CDX(i).
+  !! CDZ is not used.
+  subroutine ATMOS_DYN_FVM_fluxMFY_XVZ_cd2( &
        flux,              &
-       mom, val, DENS,    &
-       GSQRT, RMAPF,      &
+       mflx, val,         &
        num_diff,          &
        CDZ, TwoD,         &
        IIS, IIE, JJS, JJE )
     implicit none
 
     real(RP), intent(inout) :: flux    (KA,IA,JA)
-    real(RP), intent(in)  :: mom     (KA,IA,JA)
-    real(RP), intent(in)  :: val     (KA,IA,JA)
-    real(RP), intent(in)  :: DENS    (KA,IA,JA)
-    real(RP), intent(in)  :: GSQRT   (KA,IA,JA)
-    real(RP), intent(in)  :: RMAPF   (   IA,JA,2) !< 1 / map factor
+    real(RP), intent(in)  :: mflx    (KA,IA,JA) !< mass flux Y at XVZ [kg/s]
+    real(RP), intent(in)  :: val     (KA,IA,JA) !< velocity at XVZ [m/s]
     real(RP), intent(in)  :: num_diff(KA,IA,JA)
     real(RP), intent(in)  :: CDZ     (KA)
     logical,  intent(in)  :: TwoD
@@ -2230,31 +1145,27 @@ contains
     real(RP) :: vel
     integer  :: k, i, j
     !---------------------------------------------------------------------------
-
     ! note that y-index is added by -1
 
-
+    !$acc data copy(flux) copyin(mflx, val, num_diff)
 
     !$omp parallel do default(none) private(i,j,k) OMP_SCHEDULE_ collapse(2) &
     !$omp private(vel) &
-    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mom,val,DENS,flux,GSQRT,RMAPF,num_diff)
+    !$omp shared(JJS,JJE,IIS,IIE,KS,KE,mflx,val,flux,num_diff)
     !$acc parallel loop collapse(3) async
     do j = JJS, JJE+1
     do i = IIS, IIE
     do k = KS, KE
 #ifdef DEBUG
-       call CHECK( __LINE__, mom(k,i  ,j) )
-       call CHECK( __LINE__, mom(k,i,j-1) )
-
+       call CHECK( __LINE__, mflx(k,i,j) )
+       call CHECK( __LINE__, mflx(k,i,j-1) )
        call CHECK( __LINE__, val(k,i,j-1) )
        call CHECK( __LINE__, val(k,i,j) )
-
 #endif
-       vel = ( 0.5_RP * ( mom(k,i,j)+mom(k,i,j-1) ) ) &
-           / ( DENS(k,i,j) )
-       flux(k,i,j-1) = GSQRT(k,i,j) * RMAPF(i,j,+1) * vel &
+       vel = ( 0.5_RP * ( mflx(k,i,j)+mflx(k,i,j-1) ) )
+       flux(k,i,j-1) = vel &
                    * ( F2 * ( val(k,i,j)+val(k,i,j-1) ) ) &
-                   + GSQRT(k,i,j) * num_diff(k,i,j)
+                   + num_diff(k,i,j)
     enddo
     enddo
     enddo
@@ -2262,14 +1173,10 @@ contains
     k = IUNDEF; i = IUNDEF; j = IUNDEF
 #endif
 
-
+    !$acc end data
 
     return
-  end subroutine ATMOS_DYN_FVM_fluxY_XVZ_cd2
-
-
-
-
+  end subroutine ATMOS_DYN_FVM_fluxMFY_XVZ_cd2
 
   !-----------------------------------------------------------------------------
   !> weights of the face values at the full levels KS and KE in the vertical fluxes of rho*w
@@ -2293,48 +1200,6 @@ contains
 
     return
   end subroutine bnd_face_weights
-
-  !-----------------------------------------------------------------------------
-  !> weights of the velocities of the metric parts of the vertical fluxes of rho*w at the full levels KS and KE
-  !!
-  !! a(KS) - 0.5 * a_b = cl(1) * a(KS) + cl(2) * a(KS+1) + cl(3) * a(KS+2), where a_b, the value at the
-  !! boundary face KS-1/2, is extrapolated quadratically (Lagrange) from the full levels KS, KS+1 and KS+2.
-  !! The same at the top with cu and the levels KE, KE-1, KE-2 and the face KE+1/2.
-  !! For a uniform grid, cl = cu = ( 1, 10, -3 ) / 16.
-  !! The extrapolation is quadratic, not linear, so that the error of the total velocity at KS is that of the
-  !! velocity at KS+1 of the inner scheme, ( mom(KS) + mom(KS+1) ) / 2, up to the third order: the leading
-  !! errors of the fluxes at KS and KS+1 then cancel in the tendency of mom(KS), which converges at the second order.
-  subroutine bnd_extrap_weights( &
-       CDZ,    &
-       cl, cu  )
-    implicit none
-    real(RP), intent(in)  :: CDZ(KA)
-    real(RP), intent(out) :: cl(3), cu(3)
-
-    real(RP) :: d0, d1, d2
-
-    if ( KE - KS >= 2 ) then
-       ! positions relative to CZ(KS): the face KS-1/2, and the full levels KS+1 and KS+2
-       d0 = - 0.5_RP * CDZ(KS)
-       d1 = 0.5_RP * ( CDZ(KS) + CDZ(KS+1) )
-       d2 = d1 + 0.5_RP * ( CDZ(KS+1) + CDZ(KS+2) )
-       cl(1) = 1.0_RP - 0.5_RP * ( d0 - d1 ) * ( d0 - d2 ) / ( d1 * d2 )
-       cl(2) =        - 0.5_RP * d0 * ( d0 - d2 ) / ( d1 * ( d1 - d2 ) )
-       cl(3) =        - 0.5_RP * d0 * ( d0 - d1 ) / ( d2 * ( d2 - d1 ) )
-       ! positions relative to CZ(KE): the face KE+1/2, and the full levels KE-1 and KE-2
-       d0 = 0.5_RP * CDZ(KE)
-       d1 = - 0.5_RP * ( CDZ(KE) + CDZ(KE-1) )
-       d2 = d1 - 0.5_RP * ( CDZ(KE-1) + CDZ(KE-2) )
-       cu(1) = 1.0_RP - 0.5_RP * ( d0 - d1 ) * ( d0 - d2 ) / ( d1 * d2 )
-       cu(2) =        - 0.5_RP * d0 * ( d0 - d2 ) / ( d1 * ( d1 - d2 ) )
-       cu(3) =        - 0.5_RP * d0 * ( d0 - d1 ) / ( d2 * ( d2 - d1 ) )
-    else
-       cl(:) = 0.0_RP
-       cu(:) = 0.0_RP
-    end if
-
-    return
-  end subroutine bnd_extrap_weights
 
 
 

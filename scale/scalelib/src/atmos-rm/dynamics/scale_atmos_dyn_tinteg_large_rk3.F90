@@ -3,11 +3,11 @@
 !!
 !! @par Description
 !!          Temporal integration in Dynamical core for Atmospheric process
-!!          three stage Runge-Kutta scheme
+!!          three stage Runge-Kutta scheme (RK3WS2002)
 !!
 !! @author Team SCALE
 
-!! This module provides two types of 3rd order and 3 stage Runge=Kutta method in Wichere and Skamarock (2002). 
+!! This module provides the 3 stage Runge-Kutta method in Wicker and Skamarock (2002).
 !! Note that, it ensures 3rd order accuracy only for the case of linear eqautions, and is generally 2nd order accuracy.  
 !!
 !<
@@ -70,8 +70,8 @@ contains
     integer :: iv
     !---------------------------------------------------------------------------
 
-    if ( tinteg_type /= 'RK3' ) then
-       LOG_ERROR("ATMOS_DYN_Tinteg_large_rk3_setup",*) 'TINTEG_LARGE_TYPE is not RK3. Check!'
+    if ( tinteg_type /= 'RK3WS2002' ) then
+       LOG_ERROR("ATMOS_DYN_Tinteg_large_rk3_setup",*) 'TINTEG_LARGE_TYPE is not RK3WS2002. Check!'
        call PRC_abort
     end if
 
@@ -79,7 +79,7 @@ contains
   end subroutine ATMOS_DYN_Tinteg_large_rk3_setup
 
   !-----------------------------------------------------------------------------
-  !> RK3
+  !> RK3WS2002
   subroutine ATMOS_DYN_tinteg_large_rk3( &
        DENS,    MOMZ,    MOMX,    MOMY,    RHOT,    QTRC,    &
        PROG,                                                 &
@@ -112,6 +112,8 @@ contains
 
     use scale_atmos_dyn_tstep_large, only: &
        ATMOS_DYN_tstep_large
+    use scale_atmos_dyn_tstep_short, only: &
+       SplitExplicit_flag
 
     implicit none
 
@@ -232,15 +234,21 @@ contains
 
     real(DP) :: dtrk
 
+    logical :: first
     logical :: last
 
     integer :: n, iq
 
     !---------------------------------------------------------------------------
 
+    !$acc data copy(DENS,MOMZ,MOMX,MOMY,RHOT,QTRC,PROG) &
+    !$acc      create(DENS0,MOMZ0,MOMX0,MOMY0,RHOT0,QTRC0,PROG0)
+
     call PROF_rapstart("DYN_Large_RK3_Prep", 3)
 
     !##### SAVE #####
+       !$omp parallel workshare
+       !$acc kernels
 !OCL XFILL
        DENS0(:,:,:) = DENS(:,:,:)
 !OCL XFILL
@@ -253,10 +261,16 @@ contains
        RHOT0(:,:,:) = RHOT(:,:,:)
 !OCL XFILL
        QTRC0(:,:,:,:) = QTRC(:,:,:,:)
+       !$acc end kernels
+       !$omp end parallel workshare
 
        if ( VA > 0 ) then
+          !$omp parallel workshare
+          !$acc kernels
 !OCL XFILL
           PROG0(:,:,:,:) = PROG(:,:,:,:)
+          !$acc end kernels
+          !$omp end parallel workshare
        end if
 
        call PROF_rapend  ("DYN_Large_RK3_Prep", 3)
@@ -270,22 +284,37 @@ contains
        do n = 1, 3
 
           dtrk = DTL / real( 4-n, kind=DP )
+          first = n == 1
           last = n == 3
 
-          if ( n > 1 ) then
+          ! Each stage integrates from the time level n.
+          ! The split-explicit step calculates the slow terms from the state of the previous stage (DENS, ...),
+          ! and integrates from DENS0, ... by itself. The other steps integrate from DENS, ..., which are reset.
+          if ( n > 1 .and. ( .not. SplitExplicit_flag ) ) then
+             !$omp parallel workshare
+             !$acc kernels
              DENS = DENS0
              MOMZ = MOMZ0
              MOMX = MOMX0
              MOMY = MOMY0
              RHOT = RHOT0
-             if ( VA > 0 ) PROG = PROG0
+             !$acc end kernels
+             !$omp end parallel workshare
+             if ( VA > 0 ) then
+                !$omp parallel workshare
+                !$acc kernels
+                PROG = PROG0
+                !$acc end kernels
+                !$omp end parallel workshare
+             end if
           end if
 
           call ATMOS_DYN_tstep_large( &
                DENS,    MOMZ,    MOMX,    MOMY,    RHOT,    QTRC,    PROG,   & ! (inout)
                DENS_av, MOMZ_av, MOMX_av, MOMY_av, RHOT_av, QTRC_av,         & ! (inout)
-               num_diff, num_diff_q,                                         & ! (inout)
-               QTRC0,                                                        & ! (in)
+               num_diff,                                                     & ! (inout)
+               num_diff_q,                                                   & ! (inout)
+               DENS0, MOMZ0, MOMX0, MOMY0, RHOT0, QTRC0,                     & ! (in)
                DENS_tp, MOMZ_tp, MOMX_tp, MOMY_tp, RHOT_tp, RHOQ_tp,         & ! (in)
                CORIOLI,                                                      & ! (in)
                CDZ, CDX, CDY, FDZ, FDX, FDY,                                 & ! (in)
@@ -308,11 +337,13 @@ contains
                FLAG_FCT_ALONG_STREAM,                                        & ! (in)
                USE_AVERAGE .AND. last,                                       & ! (in)
                I_QV,                                                         & ! (in)
-               dtrk, dts, last                                               ) ! (in)
+               dtrk, dts, DTL, first, last                                   ) ! (in)
 
        end do
 
        call PROF_rapend  ("DYN_Large_RK3", 3)
+
+    !$acc end data
 
     return
   end subroutine ATMOS_DYN_tinteg_large_rk3

@@ -35,21 +35,51 @@
 !!                   without persistent communication
 !!   npb_nobatch   : COMM_USE_NONPC_BATCH without COMM_USE_BATCH (COMM_setup aborts; the mode does
 !!                   nothing itself): comm_check_nonpc_batch_nobatch.conf
-!! The IDs not bound to arrays (COMM_vars8_init without the array, issue #3624), with a group of two
-!! such IDs on grid 1 (vid6 and vid7):
-!!   free_dir      : an unbound ID is posted with COMM_vars (it is for the 8-direction exchange)
-!!   free_2d       : an unbound ID is posted with a 2D array
-!!   free_wait_arr : an exchange posted with an unbound ID is waited with another array
-!!   free_same_vid : two unbound IDs reserved with the same vid (they share the packing buffer) are
-!!                   declared as a group
-!!   free_wait_mem : the member posted is waited before the other member is posted
+!!   nsend_neg     : a negative COMM_NSEND_POSTED_MAX (issue #3625; COMM_setup aborts; the mode does
+!!                   nothing itself): comm_check_nsend_negative.conf
+!! The size of the array, which must be that of the grid (issue #3629):
+!!   size_vars_3d  : COMM_vars with a 3D array of KA-1 layers (as the soil arrays of issue #3628)
+!!   size_vars8_3d : COMM_vars8 with a 3D array of (0:KA)
+!!   size_wait_3d  : an exchange of a 3D array is waited with its first JA-1 rows in J (the same
+!!                   first element, which the check of the address does not detect)
+!!   size_vars_2d  : COMM_vars with a 2D array of (IA+1,JA)
+!!   size_vars8_2d : COMM_vars8 with a 2D array of (IA,JA-1)
+!!   size_wait_2d  : an exchange of a 2D array is waited with its first JA-1 rows in J
+!!   size_init     : COMM_vars8_init with a 3D array of KA-1 layers (not on the device in OpenACC
+!!                   builds: the check is made before the registration is skipped)
+!!   size_gid      : an array of the size of grid 3 (KA+2 layers) is exchanged without gid (grid 1)
+!! The groups of unbound IDs (COMM_vars8_unbound_init, issue #3632), with a group of two such IDs on
+!! grid 1 (uids(1:2)), unless the mode declares another:
+!!   ub_name       : the group is declared again with the same name and another number of the members
+!!   ub_rank_n     : the number of the members differs among the processes
+!!   ub_nmem       : a group exchanged alone (batch = .false.) has more members than COMM_vsize_max
+!!   ub_nobuf      : no packing buffer is free for a member exchanged alone (the vids 2 and 3 are in
+!!                   use, and the first member takes the last buffer, of COMM_vsize_max = 3)
+!!   ub_dir        : an unbound ID is posted with COMM_vars (it is for the 8-direction exchange)
+!!   ub_2d         : an unbound ID is posted with a 2D array
+!!   ub_wait_arr   : an exchange posted with an unbound ID is waited with another array
+!!   ub_wait_mem   : the member posted is waited before the other member is posted
+!!   ub_wait_nopost: a member is waited without a post
+!!   ub_repost     : a member waited is posted again before the other member is waited
+!!   ub_nowait     : COMM_finalize is called in a round of the group (the members posted, not waited)
+!!   ub_stale      : an ID of the group is used after COMM_finalize and COMM_setup (the group declared
+!!                   again: the IDs differ only by the setup)
+!!   ub_grid       : an ID of the group of grid 1 is given with grid 2
+!!   ub_size       : an array of another size than the grid is posted with an unbound ID
+!!   ub_grp        : an unbound ID is given to COMM_vars_group_init (also without persistent
+!!                   communication)
+!!   ub_vidbuf     : a vid is posted while a member exchanged alone has its packing buffer (the
+!!                   members take the buffers 3 and 2 of COMM_vsize_max = 3, and the vid 2 is posted)
 !! The configuration file (the first argument) gives the process layout and the communication mode.
 !! The valid uses of the IDs, which must pass the checks, are tested in test_comm (./unit).
 !! wait_other, other_grid, foreign_array, pc_same_vid, pc_dir, pc_released and pc_rel_nowait need
 !! persistent IDs and must be run with persistent communication (comm_check_pc.conf); without a
 !! persistent ID they stop with a distinct error.
-!! The modes of the unbound IDs (free_*) need persistent communication too; free_wait_arr and
-!! free_wait_mem are made in both states of the group (comm_check_pc.conf, comm_check_batch.conf).
+!! The size_* modes do not need persistent IDs.
+!! The groups of unbound IDs (ub_*) exist also without persistent communication: the runtime checks
+!! are made in both states of the group (checked: comm_check_pc.conf, and comm_check_nopc.conf
+!! without persistent communication; in batch: comm_check_batch.conf), and ub_nmem, ub_nobuf and
+!! ub_vidbuf with COMM_vsize_max = 3 (comm_check_vsize3.conf, and comm_check_nopc.conf).
 !! The modes of the groups need persistent IDs too; the runtime checks (grp_wait_mem, grp_repost,
 !! grp_rel_round, grp_in_flight) are made in both states of the group (checked: comm_check_pc.conf; in batch:
 !! comm_check_batch.conf).
@@ -81,17 +111,20 @@ program test_comm_check
      COMM_vars, &
      COMM_vars8, &
      COMM_wait, &
-     COMM_vars_group_init
+     COMM_vars_group_init, &
+     COMM_vars8_unbound_init
   use dc_test, only: &
      AssertEqual
   implicit none
 
   real(RP), allocatable :: a3d(:,:,:), b3d(:,:,:), c3d(:,:,:), d3d(:,:,:), e3d(:,:,:)
   real(RP), allocatable :: c2d(:,:)
+  real(RP), allocatable :: x3d(:,:,:), x2d(:,:)
   character(len=16) :: mode
-  integer :: gid1, gid2
-  integer :: vid1, vid2, vid3, vid4, vid5, vid6, vid7
-  logical :: grp, free
+  integer :: gid1, gid2, gid3
+  integer :: vid1, vid2, vid3, vid4, vid5
+  integer :: uids(4)
+  logical :: grp, ub
 
   call SCALE_init( "Unit test of the checks of COMM_cartesC" )
   call get_command_argument(2, mode)
@@ -103,10 +136,16 @@ program test_comm_check
        .or. mode == 'grp_wait_mem' .or. mode == 'grp_repost' .or. mode == 'grp_rel_round' .or. mode == 'grp_same_pid' &
        .or. mode == 'grp_dup' .or. mode == 'grp_4dir' .or. mode == 'grp_range' .or. mode == 'grp_rank_n' &
        .or. mode == 'grp_rank_id' .or. mode == 'grp_in_flight' .or. mode == 'batch_nol2' &
-       .or. mode == 'free_dir' .or. mode == 'free_2d' .or. mode == 'free_wait_arr' .or. mode == 'free_same_vid' &
-       .or. mode == 'free_wait_mem' .or. mode == 'npb_nobatch' )
+       .or. mode == 'npb_nobatch' .or. mode == 'nsend_neg' &
+       .or. mode == 'size_vars_3d' .or. mode == 'size_vars8_3d' .or. mode == 'size_wait_3d' &
+       .or. mode == 'size_vars_2d' .or. mode == 'size_vars8_2d' .or. mode == 'size_wait_2d' &
+       .or. mode == 'size_init' .or. mode == 'size_gid' &
+       .or. mode == 'ub_name' .or. mode == 'ub_rank_n' .or. mode == 'ub_nmem' .or. mode == 'ub_nobuf' &
+       .or. mode == 'ub_dir' .or. mode == 'ub_2d' .or. mode == 'ub_wait_arr' .or. mode == 'ub_wait_mem' &
+       .or. mode == 'ub_wait_nopost' .or. mode == 'ub_repost' .or. mode == 'ub_nowait' .or. mode == 'ub_stale' &
+       .or. mode == 'ub_grid' .or. mode == 'ub_size' .or. mode == 'ub_grp' .or. mode == 'ub_vidbuf' )
   grp = mode(1:4) == 'grp_'
-  free = mode(1:5) == 'free_'
+  ub = mode(1:3) == 'ub_'
 
   call PRC_CARTESC_setup
   call ATMOS_GRID_CARTESC_INDEX_setup( KMAX=4, IMAX=6, JMAX=6 )
@@ -183,20 +222,27 @@ program test_comm_check
         call COMM_vars_group_init( 'check-group', (/ vid1, vid3 /), gid=gid1 )
      end select
   end if
-  if ( free ) then
-     ! two IDs not bound to arrays on grid 1, and their group
-     vid6 = 6
-     vid7 = 7
-     if ( mode == 'free_same_vid' ) vid7 = 6
-     call COMM_vars8_init( 'check-f6', vid6, gid=gid1 )
-     call COMM_vars8_init( 'check-f7', vid7, gid=gid1 )
-     if ( vid6 <= 7 .or. vid7 <= 7 ) then
-        LOG_ERROR("test_comm_check",*) 'test error: no persistent ID is assigned', vid6, vid7
-        LOG_ERROR_CONT(*) '(this mode needs persistent communication)'
-        call PRC_abort
-     end if
-     ! free_same_vid must abort here
-     call COMM_vars_group_init( 'check-free', (/ vid6, vid7 /), gid=gid1 )
+  if ( ub ) then
+     ! a group of two unbound IDs on grid 1 (also without persistent communication)
+     select case ( mode )
+     case ( 'ub_name' )
+        call COMM_vars8_unbound_init( 'check-ub', 2, uids(1:2), gid=gid1 )
+        ! must abort here: the same name with another number of the members
+        call COMM_vars8_unbound_init( 'check-ub', 3, uids(1:3), gid=gid1 )
+     case ( 'ub_rank_n' )
+        ! must abort here, in all the processes
+        if ( PRC_myrank == 0 ) then
+           call COMM_vars8_unbound_init( 'check-ub', 1, uids(1:1), gid=gid1 )
+        else
+           call COMM_vars8_unbound_init( 'check-ub', 2, uids(1:2), gid=gid1 )
+        end if
+     case ( 'ub_nmem' )
+        ! must abort here: the members are exchanged alone, and COMM_vsize_max is 3
+        call COMM_vars8_unbound_init( 'check-ub', 4, uids(1:4), gid=gid1, batch=.false. )
+     case default
+        call COMM_vars8_unbound_init( 'check-ub', 2, uids(1:2), gid=gid1 )
+     end select
+     LOG_INFO("test_comm_check",*) 'unbound IDs: ', uids(1:2)
   end if
   if ( mode == 'pc_same_vid' ) then
      ! another persistent variable with the vid of a3d on grid 1
@@ -284,26 +330,123 @@ program test_comm_check
      call COMM_vars8( c3d, vid3, gid=gid1 )
      call COMM_wait ( a3d, vid1, .false., gid=gid1 )
      call COMM_vars_finalize( gid1 )
-  case ( 'free_dir' )
-     ! must abort at the post: an unbound ID is for the 8-direction exchange
-     call COMM_vars ( c3d, vid6, gid=gid1 )
-     call COMM_wait ( c3d, vid6, .false., gid=gid1 )
-  case ( 'free_2d' )
-     ! must abort at the post: the IDs above COMM_vsize_max are not for 2D arrays
-     call COMM_vars8( c2d, vid6, gid=gid1 )
-     call COMM_wait ( c2d, vid6, .false., gid=gid1 )
-  case ( 'free_wait_arr' )
-     ! must abort at the wait: the exchange of vid6 is of c3d
-     call COMM_vars8( c3d, vid6, gid=gid1 )
-     call COMM_vars8( d3d, vid7, gid=gid1 )
-     call COMM_wait ( e3d, vid6, .false., gid=gid1 )
-  case ( 'free_wait_mem' )
-     ! must abort at the wait of c3d: the other member is not posted
-     call COMM_vars8( c3d, vid6, gid=gid1 )
-     call COMM_wait ( c3d, vid6, .false., gid=gid1 )
   case ( 'grp_dup' )
      ! must abort here: c3d is in the group
      call COMM_vars_group_init( 'check-group2', (/ vid4, vid3 /), gid=gid1 )
+  case ( 'size_vars_3d' )
+     ! must abort at the post: the array has KA-1 layers
+     allocate( x3d(KA-1,IA,JA) )
+     x3d(:,:,:) = 7.0_RP
+     call COMM_vars( x3d, 2, gid=gid1 )
+     call COMM_wait( x3d, 2, .false., gid=gid1 )
+  case ( 'size_vars8_3d' )
+     ! must abort at the post: the array has KA+1 layers
+     allocate( x3d(0:KA,IA,JA) )
+     x3d(:,:,:) = 7.0_RP
+     call COMM_vars8( x3d, 2, gid=gid1 )
+     call COMM_wait ( x3d, 2, .false., gid=gid1 )
+  case ( 'size_wait_3d' )
+     ! must abort at the wait: the array waited has the first element of c3d but JA-1 rows in J
+     call COMM_vars8( c3d, 2, gid=gid1 )
+     call COMM_wait ( c3d(:,:,1:JA-1), 2, .false., gid=gid1 )
+  case ( 'size_vars_2d' )
+     ! must abort at the post: the array has IA+1 columns in I
+     allocate( x2d(IA+1,JA) )
+     x2d(:,:) = 7.0_RP
+     call COMM_vars( x2d, 2, gid=gid1 )
+     call COMM_wait( x2d, 2, .false., gid=gid1 )
+  case ( 'size_vars8_2d' )
+     ! must abort at the post: the array has JA-1 rows in J
+     allocate( x2d(IA,JA-1) )
+     x2d(:,:) = 7.0_RP
+     call COMM_vars8( x2d, 2, gid=gid1 )
+     call COMM_wait ( x2d, 2, .false., gid=gid1 )
+  case ( 'size_wait_2d' )
+     ! must abort at the wait: the array waited has the first element of c2d but JA-1 rows in J
+     call COMM_vars8( c2d, 2, gid=gid1 )
+     call COMM_wait ( c2d(:,1:JA-1), 2, .false., gid=gid1 )
+  case ( 'size_init' )
+     ! must abort at the registration: the array has KA-1 layers; it is not put on the device, so
+     ! that in OpenACC builds the check is made before the registration of such an array is skipped
+     allocate( x3d(KA-1,IA,JA) )
+     x3d(:,:,:) = 7.0_RP
+     call COMM_vars8_init( 'check-x', x3d, vid5, gid=gid1 )
+  case ( 'size_gid' )
+     ! must abort at the post: the array is of grid 3 (KA+2 layers), and is given without gid (grid 1)
+     call COMM_regist( KA+2, IA, JA, IHALO, JHALO, gid3 )
+     allocate( x3d(KA+2,IA,JA) )
+     x3d(:,:,:) = 7.0_RP
+     call COMM_vars8( x3d, 2 )
+     call COMM_wait ( x3d, 2, .false. )
+  case ( 'ub_nobuf' )
+     ! must abort at the post of b3d: the vids 2 and 3 are in use, and e3d takes the buffer of vid 1
+     ! (COMM_vsize_max = 3)
+     call COMM_vars8( c3d, 2, gid=gid1 )
+     call COMM_vars8( d3d, 3, gid=gid1 )
+     call COMM_vars8( e3d, uids(1), gid=gid1 )
+     call COMM_vars8( b3d, uids(2), gid=gid1 )
+  case ( 'ub_grp' )
+     ! must abort here: the IDs are unbound
+     call COMM_vars_group_init( 'check-group', uids(1:2), gid=gid1 )
+  case ( 'ub_vidbuf' )
+     ! must abort at the post of the vid 2: the second member has its buffer (COMM_vsize_max = 3)
+     call COMM_vars8( c3d, uids(1), gid=gid1 )
+     call COMM_vars8( d3d, uids(2), gid=gid1 )
+     call COMM_vars8( e3d, 2, gid=gid1 )
+     call COMM_wait ( e3d, 2, .false., gid=gid1 )
+     call COMM_wait ( c3d, uids(1), .false., gid=gid1 )
+     call COMM_wait ( d3d, uids(2), .false., gid=gid1 )
+  case ( 'ub_dir' )
+     ! must abort at the post: an unbound ID is for the 8-direction exchange
+     call COMM_vars ( c3d, uids(1), gid=gid1 )
+     call COMM_wait ( c3d, uids(1), .false., gid=gid1 )
+  case ( 'ub_2d' )
+     ! must abort at the post: an unbound ID is for 3D arrays
+     call COMM_vars8( c2d, uids(1), gid=gid1 )
+     call COMM_wait ( c2d, uids(1), .false., gid=gid1 )
+  case ( 'ub_wait_arr' )
+     ! must abort at the wait: the exchange of uids(1) is of c3d
+     call COMM_vars8( c3d, uids(1), gid=gid1 )
+     call COMM_vars8( d3d, uids(2), gid=gid1 )
+     call COMM_wait ( e3d, uids(1), .false., gid=gid1 )
+  case ( 'ub_wait_mem' )
+     ! must abort at the wait of c3d: the other member is not posted
+     call COMM_vars8( c3d, uids(1), gid=gid1 )
+     call COMM_wait ( c3d, uids(1), .false., gid=gid1 )
+  case ( 'ub_wait_nopost' )
+     ! must abort at the wait: nothing is posted with uids(1)
+     call COMM_wait ( c3d, uids(1), .false., gid=gid1 )
+  case ( 'ub_repost' )
+     ! must abort at the second post of c3d: d3d is not waited
+     call COMM_vars8( c3d, uids(1), gid=gid1 )
+     call COMM_vars8( d3d, uids(2), gid=gid1 )
+     call COMM_wait ( c3d, uids(1), .false., gid=gid1 )
+     call COMM_vars8( c3d, uids(1), gid=gid1 )
+  case ( 'ub_nowait' )
+     ! must abort at COMM_finalize: the members are posted and not waited
+     call COMM_vars8( c3d, uids(1), gid=gid1 )
+     call COMM_vars8( d3d, uids(2), gid=gid1 )
+  case ( 'ub_stale' )
+     ! must abort at the post: the IDs are of the last setup. The group is declared again, so
+     ! that the IDs of the new setup have the same numbers on the grid: only the setup differs
+     call COMM_finalize
+     call COMM_setup
+     call COMM_regist( KA, IA, JA, IHALO, JHALO, gid1 )
+     call COMM_vars8_unbound_init( 'check-ub', 2, uids(3:4), gid=gid1 )
+     call COMM_vars8( c3d, uids(1), gid=gid1 )
+     call COMM_vars8( d3d, uids(2), gid=gid1 )
+     call COMM_wait ( c3d, uids(1), .false., gid=gid1 )
+     call COMM_wait ( d3d, uids(2), .false., gid=gid1 )
+  case ( 'ub_grid' )
+     ! must abort at the post: the IDs are of grid 1
+     call COMM_vars8( c3d, uids(1), gid=gid2 )
+     call COMM_wait ( c3d, uids(1), .false., gid=gid2 )
+  case ( 'ub_size' )
+     ! must abort at the post: the array has KA-1 layers
+     allocate( x3d(KA-1,IA,JA) )
+     x3d(:,:,:) = 7.0_RP
+     call COMM_vars8( x3d, uids(1), gid=gid1 )
+     call COMM_wait ( x3d, uids(1), .false., gid=gid1 )
   end select
 
   call COMM_finalize

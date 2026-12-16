@@ -32,39 +32,38 @@ module scale_atmos_dyn_tstep_tracer
   abstract interface
      !> calculation values at next temporal step
      subroutine step( &
-          QTRCo, & ! (out)
+          QTRCo, & ! (inout)
           qflx, & ! (out)
           QTRC, QTRC0, RHOQ_t, &! (in)
-          DENS00, DENS, & ! (in)
+          D0, D, & ! (in)
+          DENS0, DENS, & ! (in)
           mflx_hi, num_diff, & ! (in)
-          GSQRT, MAPF, & ! (in)
-          CDZ, RCDZ, RCDX, RCDY, & ! (in)
+          CDZ, & ! (in)
           TwoD, & ! (in)
           dtl, & ! (in)
           FLAG_FCT_TRACER, & ! (in)
-          FLAG_FCT_ALONG_STREAM ) ! (in)
+          FLAG_FCT_ALONG_STREAM, & ! (in)
+          FLAG_NUM_DIFF ) ! (in)
        use scale_precision
        use scale_atmos_grid_cartesC_index
        use scale_index
-       real(RP), intent(inout) :: QTRCo   (KA,IA,JA)
-       real(RP), intent(out) :: qflx    (KA,IA,JA,3)
+       real(RP), intent(inout) :: QTRCo   (KA,IA,JA) ! must not be the same array as any input
+       real(RP), intent(out) :: qflx    (KA,IA,JA,3) ! integrated over the face [kg/s]
        real(RP), intent(in)  :: QTRC    (KA,IA,JA)
        real(RP), intent(in)  :: QTRC0   (KA,IA,JA)
        real(RP), intent(in)  :: RHOQ_t  (KA,IA,JA)
-       real(RP), intent(in)  :: DENS00  (KA,IA,JA)
+       real(RP), intent(in)  :: D0      (KA,IA,JA)   ! masses of the cells [kg] (VOL_XYZ DENS0) and of the end of the (sub)step
+       real(RP), intent(in)  :: D       (KA,IA,JA)
+       real(RP), intent(in)  :: DENS0   (KA,IA,JA)   ! densities of the same times [kg/m3], read only with FLAG_FCT_TRACER
        real(RP), intent(in)  :: DENS    (KA,IA,JA)
-       real(RP), intent(in)  :: mflx_hi (KA,IA,JA,3)
-       real(RP), intent(in)  :: num_diff(KA,IA,JA,3)
-       real(RP), intent(in)  :: GSQRT   (KA,IA,JA,I_XYZ_MAX)
-       real(RP), intent(in)  :: MAPF    (IA,JA,2)
+       real(RP), intent(in)  :: mflx_hi (KA,IA,JA,3) ! integrated over the face [kg/s]
+       real(RP), intent(in)  :: num_diff(KA,IA,JA,3) ! integrated over the face [kg/s]
        real(RP), intent(in)  :: CDZ(KA)
-       real(RP), intent(in)  :: RCDZ(KA)
-       real(RP), intent(in)  :: RCDX(IA)
-       real(RP), intent(in)  :: RCDY(JA)
        logical , intent(in)  :: TwoD
        real(RP), intent(in)  :: dtl
        logical,  intent(in)  :: FLAG_FCT_TRACER
        logical,  intent(in)  :: FLAG_FCT_ALONG_STREAM
+       logical,  intent(in)  :: FLAG_NUM_DIFF ! add the numerical diffusion num_diff to the fluxes (.false.: num_diff is not read)
      end subroutine step
 
   end interface

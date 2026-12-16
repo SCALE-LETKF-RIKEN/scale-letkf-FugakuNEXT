@@ -32,20 +32,28 @@
 !! reference too). Between the reference and the case, all the variables are exchanged with other
 !! values, so that no value of the reference is left in the buffers (a buffer not packed again
 !! would be sent with them unnoticed). All the cases are run without FILL_BND, so that the halos at
-!! the non-periodic boundaries keep the values left by the exchange, and again with FILL_BND.
+!! the non-periodic boundaries keep the values left by the exchange, and again with FILL_BND (unless
+!! SKIP_FILL_BND, below).
 !!
 !! The result of each variable after a case (in each round, without and with FILL_BND) does not
 !! depend on the case: the result with the first communication configuration is kept, and the
 !! results of all the cases with the other configurations are compared with it on every cell
 !! (e.g., a new option of the communication against the current code).
-!! The values of the inner cells are integers below 2**24 (exact in single precision), unique while
-!! the global numbers of cells in x and in y and KA (of grid 2) are below 100; keep the layouts so
-!! (run_comm_large.conf, whose messages exceed the eager limit of Open MPI, is 96 x 96 x 64). The
-!! sentinel values exceed 2**24, so they are rounded in single precision and tell the halos apart
-!! less well (the test does not fail by that).
+!! The values of the inner cells are integers, unique while the global numbers of cells in x and in
+!! y and KA (of grid 2) are below 100, and below 2**24 (exact in single precision) while the global
+!! number of cells in y is 76 or less too (q4 exceeds 2**24 at y = 77 from x = 72, and beyond):
+!! keep the layouts so (run_comm_large.conf, whose messages exceed the eager limit of Open MPI, is
+!! 96 x 76 x 64, and its largest value, of q4, is 16,769,664). The sentinel values exceed 2**24, so
+!! they are rounded in single precision and tell the halos apart less well (the test does not fail
+!! by that).
 !! With PROF_MPI_BARRIER = .true. (PARAM_PROF), set SKIP_ASYMMETRIC = .true. (PARAM_TEST_COMM_ORDER,
 !! in the first file): the posts and waits differ among the processes in case 4, which hangs with
 !! the barriers of the current code, so it is skipped (run_comm_barrier.conf).
+!! With SKIP_FILL_BND = .true. (PARAM_TEST_COMM_ORDER), the cases of phases A, B and C are run only
+!! without FILL_BND (run_comm_large.conf, to keep it short in the debug build): FILL_BND only copies
+!! the inner cells to the halos at the non-periodic boundaries after the wait (copy_boundary), with
+!! the same messages, so the runs with it are covered by the other layouts. The setups again below
+!! are still made with FILL_BND.
 !!
 !! The number of the persistent requests of each variable (COMM_get_pc_info) is checked against
 !! the layout of the exchange that PARAM_COMM_CARTESC selects (COMM_USE_PC_LAYOUT2), so that a
@@ -73,14 +81,57 @@
 !! processes. The setups again below declare a group, and declare another one with the variables
 !! registered again without the release.
 !!
+!! Groups of unbound IDs (COMM_vars8_unbound_init, issue #3632): after phase B, the same groups
+!! are declared with the IDs of COMM_vars8_unbound_init (phase C), each one twice (the same IDs),
+!! a persistent variable registered before them and one after them (their IDs follow the
+!! registrations only), and the IDs of the first two members of the first group swapped; their
+!! state (checked, or in batch with COMM_USE_BATCH and COMM_USE_NONPC_BATCH) is checked. The cases
+!! of phase B are run with them, and three more: two groups and the vids 1 to 3 in progress at the
+!! same time, a group in batch with all the vids of the grid in progress (2-D exchanges), and
+!! COMM_vars_finalize (with the persistent variables registered again) between the posts of a
+!! group, between the posts and the waits, and between the waits: the IDs of the groups stay valid.
+!! A group of two arrays that are never on the device (h1 and h2) is exchanged too: in the OpenACC
+!! build, COMM writes a warning once for the group in batch (in each process), and the test writes
+!! a line for it (HOST_MARK below), which make run-comm-order counts against the warnings; without
+!! OpenACC it is a usual group (and neither is written).
+!! In the second run of the cases (with FILL_BND) the groups are declared again after
+!! COMM_vars_finalize: the IDs must be those of the first declaration.
+!!
+!! The limit of the sends in progress (COMM_NSEND_POSTED_MAX of PARAM_COMM_CARTESC, issue #3625):
+!! the order freedom above holds only with COMM_NSEND_POSTED_MAX = 0, which the comm_order_*.conf
+!! files set; with a limit, the oldest exchanges are completed at a post, and the exchanges must be
+!! posted in the same order in all the processes. With SAME_ORDER = .true. (PARAM_TEST_COMM_ORDER,
+!! in the first file or in any communication file; the files are read before the first setup), the
+!! whole job posts and waits in the same order in all the processes (perm is the identity, and
+!! case 4 is skipped), including the configurations without a limit, which are the reference. A
+!! communication file with COMM_NSEND_POSTED_MAX > 0 without SAME_ORDER aborts (also with the
+!! default value of COMM_setup, checked after it). After the phases of each configuration, phase D
+!! exchanges 2-D arrays of grid 1 with the vids 1 to 21 (COMM_vsize_max must be at least 21): vid 21
+!! posted, 48 exchanges posted and waited one at a time (vids 1 to 3 in turn), the vids 1 to 20
+!! posted and waited in the reverse order, and vid 21 waited, checked with the source cells (the
+!! queue of the exchanges in progress is compacted and extended). Then the counts of the limit
+!! (COMM_get_nsend_posted_info) are checked: no exchange completed by the limit without a limit;
+!! with a limit, the peak of the nominal sends in progress is at most the limit or the nominal
+!! sends of the largest exchange of the two grids, some exchanges are completed by the limit where
+!! phase D exceeds it (21 times the largest exchange of grid 1), and none with a limit never
+!! reached (1000000 or more), where the peak is at least that of phase D. With the limit 1 and the
+!! groups in batch, the case "exchange posted after a group" of phases B and C checks that the post
+!! of d1 after the round of the group ga is started completes that round by the limit (the count of
+!! the exchanges completed by the limit increases by one): a group of persistent variables in phase
+!! B, and of unbound IDs in phase C (comm_order_pc_batch_d1.conf).
+!!
 !! The first argument is the configuration file of the grid and the process layout (run_comm_*.conf).
 !! The other arguments are configuration files of the communication (PARAM_COMM_CARTESC): all the
-!! cases are run for each of them in turn (COMM_finalize and COMM_setup in between), and each must
-!! use persistent communication. Without them, the namelist in the first file is used. With two or
+!! cases are run for each of them in turn (COMM_finalize and COMM_setup in between). Without
+!! persistent communication (COMM_USE_MPI_PC = .false.), only phase C is run, with the persistent
+!! variables exchanged as with their vids; the first configuration must use persistent
+!! communication. Without them, the namelist in the first file is used (the run_comm_*.conf files
+!! set only COMM_NSEND_POSTED_MAX = 0 in it, so that they run without SAME_ORDER). With two or
 !! more of them, the results with the first one are compared with those with the others, and all
-!! of them are then set up again twice in turn with a single exchange and a round of a group (a
-!! buffer or a communicator not freed at COMM_finalize aborts the next COMM_regist or the next
-!! declaration that allocates it).
+!! of them are then set up again twice in turn with a single exchange, a round of a group (with
+!! persistent communication) and a round of a group of unbound IDs, whose IDs must differ from
+!! those of the last setup (a buffer, a table or a communicator not freed at COMM_finalize aborts
+!! the next COMM_regist or the next declaration that allocates it).
 !<
 !-------------------------------------------------------------------------------
 #include "scalelib.h"
@@ -115,11 +166,14 @@ program test_comm_order
      COMM_get_vsize_max, &
      COMM_get_pc_info, &
      COMM_vars_group_init, &
+     COMM_vars8_unbound_init, &
+     COMM_get_nsend_posted_info, &
      COMM_PC_GROUP_NONE, &
      COMM_PC_GROUP_CHECK, &
      COMM_PC_GROUP_BATCH
   use dc_test, only: &
      AssertEqual
+  use, intrinsic :: iso_fortran_env, only: int64
   implicit none
 
   type grid_t
@@ -157,20 +211,34 @@ program test_comm_order
   integer, parameter :: V_Q3 = 15, V_Q4 = 16           ! 8-direction persistent, grid 1
   integer, parameter :: NF = 16
   integer, parameter :: OP_2D = NF + 1                 ! (in a case) 2-D exchanges with the packing buffer of a1
+  integer, parameter :: OP_VFIN = NF + 2               ! (in a case, phase C) COMM_vars_finalize, and the registration again
+  integer, parameter :: OP_MARK = NF + 3               ! (in a case) the count of the exchanges completed by the limit is kept
+  integer, parameter :: OP_DRAINED = NF + 4            ! (in a case) the group of ga was completed by the limit 1 since OP_MARK
   integer, parameter :: NREENTRY = 2                   ! rounds of the setups again with all the configurations
   integer, parameter :: NROUND = 2
   integer, parameter :: NREQ_GROUP_MAX = 16            ! requests of a group in batch at most
+  integer, parameter :: NV_D = 21                      ! phase D: vids 1 to NV_D
+  integer, parameter :: NSEND_NEVER = 1000000          ! a limit of the sends in progress never reached in the test
 
   real(RP), allocatable, target :: a1(:,:,:), b1(:,:,:), c1(:,:,:), d1(:,:,:), e1(:,:,:), f1(:,:,:)
   real(RP), allocatable, target :: z1(:,:,:), n1(:,:,:), a2(:,:,:), b2(:,:,:), z2(:,:,:), m1(:,:,:)
   real(RP), allocatable, target :: q1(:,:,:), q2(:,:,:), q3(:,:,:), q4(:,:,:)
   real(RP), allocatable         :: s1(:,:) ! 2-D, grid 1
+  real(RP), allocatable, target :: h1(:,:,:), h2(:,:,:) ! grid 1, never on the device (run_ub_host)
+  character(len=*), parameter   :: HOST_MARK = 'test_comm_order: host arrays in a group in batch: test-ub-host'
+  logical :: host_marked        !< HOST_MARK is written in the setup
 
-  type(grid_t)  :: grd(2)
-  type(field_t) :: fld(NF)
+  ! grd has the SAVE attribute: with ifx 2022.0 and 2023.2 (not 2026.2) and -qopenmp, a variable
+  ! of the main program whose array element itself is the selector of an ASSOCIATE (g => grd(...)
+  ! below; a component of an element, as fld(f)%v, is not) has another copy in some of the internal
+  ! procedures unless it has the attribute (a SAVE statement without a list is not enough), and the
+  ! arrays are then allocated with the size 0 (issue #3647). fld, saved, ub_first and nreg_ub have
+  ! it too, so that an ASSOCIATE on their elements added later does not bring the bug back
+  type(grid_t),  save :: grd(2)
+  type(field_t), save :: fld(NF)
 
   ! results with the first communication configuration: (field, round, FILL_BND)
-  type(saved_t) :: saved(NF,NROUND,0:1)
+  type(saved_t), save :: saved(NF,NROUND,0:1)
   integer       :: ncompare     !< number of the results compared with saved
   logical       :: fill_bnd     !< FILL_BND of COMM_wait
 
@@ -182,8 +250,13 @@ program test_comm_order
   integer, parameter   :: gb(3) = (/ V_A2, V_B2, V_Z2 /)
   logical :: batch              !< COMM_USE_BATCH of the configuration
   logical :: batch_nonpc        !< COMM_USE_NONPC_BATCH of the configuration
-  logical :: unbound = .false.  !< phase C: the members of the groups are IDs not bound to the arrays
+  logical :: pc_on              !< persistent communication of the configuration (COMM_USE_MPI_PC, two-sided)
+  integer, save :: ub_first(NF) !< phase C: IDs of the first declaration of the groups of unbound IDs in a setup (0: none)
+  integer :: ub_again(2) = 0    !< IDs of the group of unbound IDs in the last setup again (0: none)
+  integer, save :: nreg_ub(2)   !< phase C: number of the persistent variables registered on each grid
   logical :: skip_case4         !< skip case 4 (SKIP_ASYMMETRIC of PARAM_TEST_COMM_ORDER)
+  logical :: only_no_fill_bnd   !< run the cases only without FILL_BND (SKIP_FILL_BND of PARAM_TEST_COMM_ORDER)
+  logical :: same_order_job     !< post and wait in the same order in all the processes (SAME_ORDER of PARAM_TEST_COMM_ORDER)
 
   character(len=H_LONG) :: comm_conf
   integer :: nconf, iconf, irep
@@ -235,6 +308,8 @@ program test_comm_order
   call alloc( q4, 1 )
   allocate( s1(grd(1)%IA,grd(1)%JA) )
   s1(:,:) = 0.0_RP
+  call alloc( h1, 1 )
+  call alloc( h2, 1 )
 
   call set_field( V_A1, "a1", a1, 1, 8, .true.,  1 )
   call set_field( V_B1, "b1", b1, 1, 8, .true.,  2 )
@@ -252,6 +327,18 @@ program test_comm_order
   call set_field( V_Q2, "q2", q2, 1, 8, .true., 10 )
   call set_field( V_Q3, "q3", q3, 1, 8, .true., 11 )
   call set_field( V_Q4, "q4", q4, 1, 8, .true., 12 )
+
+  ! the arrays have the size of their grid in the main program (issue #3647)
+  do f = 1, NF
+     call AssertEqual( "shape of "//fld(f)%name, &
+                       (/ grd(fld(f)%grid)%KA, grd(fld(f)%grid)%IA, grd(fld(f)%grid)%JA /), shape(fld(f)%v) )
+     call AssertEqual( "shape of ref of "//fld(f)%name, &
+                       (/ grd(fld(f)%grid)%KA, grd(fld(f)%grid)%IA, grd(fld(f)%grid)%JA /), shape(fld(f)%ref) )
+     call AssertEqual( "shape of expect of "//fld(f)%name, &
+                       (/ grd(fld(f)%grid)%KA, grd(fld(f)%grid)%IA, grd(fld(f)%grid)%JA /), shape(fld(f)%expect) )
+  end do
+  call AssertEqual( "shape of h1", (/ grd(1)%KA, grd(1)%IA, grd(1)%JA /), shape(h1) )
+  call AssertEqual( "shape of h2", (/ grd(1)%KA, grd(1)%IA, grd(1)%JA /), shape(h2) )
 
   if ( PRC_TwoD ) then
      allocate( ga(4), lone(1) )
@@ -271,34 +358,45 @@ program test_comm_order
   do iconf = 1, max( nconf, 1 )
      call setup_comm( (/ ( .true., f = 1, NF ) /) )
 
+     if ( .not. pc_on ) then
+        ! only phase C: the results are compared with those of the first configuration
+        if ( iconf == 1 ) then
+           call AssertEqual( "persistent communication in the first configuration ("//trim(comm_conf)//")", .true., .false. )
+        end if
+        if ( PRC_myrank == 0 ) write(*,*) 'test_comm_order: phase C only (no persistent communication): ', trim(comm_conf)
+        call run_phase_c
+        call run_phase_d
+        call COMM_finalize
+        cycle
+     end if
+
      ! phase A
      fill_bnd = .false.
      call run_cases
-     fill_bnd = .true.
-     call run_cases
+     if ( .not. only_no_fill_bnd ) then
+        fill_bnd = .true.
+        call run_cases
+     end if
 
      ! phase B: groups
      call COMM_vars_finalize
      call setup_groups
      fill_bnd = .false.
      call run_group_cases
-     fill_bnd = .true.
-     call run_group_cases
+     if ( .not. only_no_fill_bnd ) then
+        fill_bnd = .true.
+        call run_group_cases
+     end if
 
-     ! phase C: the same groups, with IDs that are not bound to the arrays (issue #3624). The IDs
-     ! of the first two members of the first group are swapped after the declaration (in all the
-     ! processes): an ID is given with an array other than that of its registration
+     ! phase C: groups of unbound IDs (COMM_vars8_unbound_init, issue #3632)
      call COMM_vars_finalize
-     unbound = .true.
-     call setup_groups
-     f = fld(ga(1))%vid
-     fld(ga(1))%vid = fld(ga(2))%vid
-     fld(ga(2))%vid = f
-     fill_bnd = .false.
-     call run_group_cases
-     fill_bnd = .true.
-     call run_group_cases
-     unbound = .false.
+     call run_phase_c
+     if ( only_no_fill_bnd .and. PRC_myrank == 0 ) then
+        write(*,*) 'test_comm_order: cases with FILL_BND = T skipped (SKIP_FILL_BND), ', trim(comm_conf)
+     end if
+
+     ! phase D: the queue of the limit of the sends in progress (issue #3625), and its counts
+     call run_phase_d
 
      call COMM_vars_finalize
      call COMM_finalize
@@ -321,7 +419,8 @@ program test_comm_order
      do iconf = 1, nconf
         call setup_comm( (/ ( f == V_A1 .or. f == V_B1 .or. f == V_D1 .or. f == V_A2, f = 1, NF ) /) )
         call run_single( (/ V_A1, V_D1, V_A2 /) )
-        call run_group_single
+        if ( pc_on ) call run_group_single
+        call run_ub_single
         call COMM_vars_finalize
         call COMM_finalize
      end do
@@ -400,6 +499,8 @@ contains
     logical, intent(in) :: sel(NF)
     logical :: layout2
     integer :: f
+    integer :: nsend_max, nsend, nsend_peak, nsend_exch_max
+    integer(int64) :: ndrain
 
     if ( nconf > 0 ) then
        ! COMM_setup reads its namelist from IO_FID_CONF
@@ -414,6 +515,17 @@ contains
     call COMM_setup
     call COMM_regist( grd(1)%KA, grd(1)%IA, grd(1)%JA, grd(1)%IHALO, grd(1)%JHALO, grd(1)%gid )
     call COMM_regist( grd(2)%KA, grd(2)%IA, grd(2)%JA, grd(2)%IHALO, grd(2)%JHALO, grd(2)%gid )
+    call read_layout2( layout2 )
+
+    ! a limit of the sends in progress (also the default of COMM_setup) requires the same order
+    call COMM_get_nsend_posted_info( nsend_max, nsend, nsend_peak, ndrain, nsend_exch_max, gid=grd(1)%gid )
+    if ( nsend_max > 0 .and. .not. same_order_job ) then
+       LOG_INFO("test_comm_order",*) 'COMM_NSEND_POSTED_MAX > 0 requires SAME_ORDER (the posts would differ among the processes): ', &
+                                      trim(comm_conf), nsend_max
+       call AssertEqual( "COMM_NSEND_POSTED_MAX > 0 requires SAME_ORDER ("//trim(comm_conf)//")", 0, nsend_max )
+    end if
+    ub_first(:) = 0
+    host_marked = .false.
 
     do f = 1, NF
        fld(f)%vid = fld(f)%pid
@@ -423,25 +535,35 @@ contains
        else
           call COMM_vars_init ( fld(f)%name, fld(f)%v, fld(f)%vid, gid=grd(fld(f)%grid)%gid )
        end if
-       ! without a persistent ID the exchange silently falls back to the non-persistent one
-       if ( fld(f)%vid <= COMM_get_vsize_max() ) then
-          call AssertEqual( "persistent ID of "//fld(f)%name//" ("//trim(comm_conf)//")", .true., .false. )
+       if ( pc_on ) then
+          ! without a persistent ID the exchange silently falls back to the non-persistent one
+          if ( fld(f)%vid <= COMM_get_vsize_max() ) then
+             call AssertEqual( "persistent ID of "//fld(f)%name//" ("//trim(comm_conf)//")", .true., .false. )
+          end if
+       else
+          ! without persistent communication: the vid is unchanged
+          call AssertEqual( "vid of "//fld(f)%name//", not persistent ("//trim(comm_conf)//")", fld(f)%pid, fld(f)%vid )
        end if
     end do
 
-    call read_layout2( layout2 )
     call check_pc_info( sel, layout2 )
   end subroutine setup_comm
 
   !-----------------------------------------------------------------------------
   !> the layout 2 of the persistent exchange is selected in PARAM_COMM_CARTESC of IO_FID_CONF (the
   !! namelist of COMM_setup, with the same items and default values), and so is the batch of the
-  !! groups (batch)
-  subroutine read_layout2( layout2 )
+  !! groups (batch). With fid, the namelist is read from that unit; nsend_max is
+  !! COMM_NSEND_POSTED_MAX given in it (-1 if it is not given: the default of COMM_setup, checked
+  !! after it in setup_comm)
+  subroutine read_layout2( layout2, fid, nsend_max )
     logical, intent(out) :: layout2
+    integer, intent(in),  optional :: fid
+    integer, intent(out), optional :: nsend_max
 
     integer :: COMM_vsize_max, COMM_vsize_max_pc
     logical :: COMM_USE_MPI_PC, COMM_USE_MPI_ONESIDED, COMM_USE_PC_LAYOUT2, COMM_USE_BATCH, COMM_USE_NONPC_LAYOUT2, COMM_USE_NONPC_BATCH
+    integer :: COMM_nsend_posted_max
+    logical :: COMM_USE_PROGRESS
     namelist / PARAM_COMM_CARTESC / &
        COMM_vsize_max, &
        COMM_vsize_max_pc, &
@@ -450,12 +572,19 @@ contains
        COMM_USE_PC_LAYOUT2, &
        COMM_USE_BATCH, &
        COMM_USE_NONPC_LAYOUT2, &
-       COMM_USE_NONPC_BATCH
-    integer :: ierr
+       COMM_USE_NONPC_BATCH, &
+       COMM_nsend_posted_max, &
+       COMM_USE_PROGRESS
+    integer :: ierr, fid_
 
     COMM_USE_MPI_PC = .true.
+#ifdef __FUJITSU
+    COMM_USE_MPI_ONESIDED = .true.
+#else
     COMM_USE_MPI_ONESIDED = .false.
+#endif
 #ifdef _OPENACC
+    COMM_USE_MPI_ONESIDED = .false.
     COMM_USE_PC_LAYOUT2 = .true.
     COMM_USE_BATCH = .true.
     COMM_USE_NONPC_LAYOUT2 = .true.
@@ -466,32 +595,86 @@ contains
     COMM_USE_NONPC_LAYOUT2 = .false.
     COMM_USE_NONPC_BATCH = .false.
 #endif
-    rewind( IO_FID_CONF )
-    read( IO_FID_CONF, nml=PARAM_COMM_CARTESC, iostat=ierr )
+    COMM_nsend_posted_max = -1
+    COMM_USE_PROGRESS = .false.
+    fid_ = IO_FID_CONF
+    if ( present(fid) ) fid_ = fid
+    rewind( fid_ )
+    read( fid_, nml=PARAM_COMM_CARTESC, iostat=ierr )
     if ( ierr > 0 ) then
        call AssertEqual( "PARAM_COMM_CARTESC read by the test ("//trim(comm_conf)//")", 0, ierr )
     end if
+    if ( present(nsend_max) ) nsend_max = COMM_nsend_posted_max
     layout2 = COMM_USE_PC_LAYOUT2 .and. COMM_USE_MPI_PC .and. .not. COMM_USE_MPI_ONESIDED
+    pc_on   = COMM_USE_MPI_PC .and. .not. COMM_USE_MPI_ONESIDED
     batch   = COMM_USE_BATCH .and. layout2 .and. .not. PRC_TwoD ! the batch is not used in 2-D
     batch_nonpc = COMM_USE_NONPC_BATCH
   end subroutine read_layout2
 
   !-----------------------------------------------------------------------------
-  !> the namelist of the test in the first configuration file (before it is replaced by setup_comm)
+  !> the namelist of the test in the first configuration file (before it is replaced by setup_comm),
+  !! and SAME_ORDER and COMM_NSEND_POSTED_MAX of each communication file (read before the first
+  !! setup): a limit of the sends in progress requires SAME_ORDER
   subroutine read_test_conf
     logical :: SKIP_ASYMMETRIC
+    logical :: SKIP_FILL_BND
+    logical :: SAME_ORDER
     namelist / PARAM_TEST_COMM_ORDER / &
-       SKIP_ASYMMETRIC
-    integer :: ierr
+       SKIP_ASYMMETRIC, &
+       SKIP_FILL_BND, &
+       SAME_ORDER
+    character(len=H_LONG) :: fname
+    logical :: layout2
+    integer :: nsend_max, nsend_max_any
+    integer :: ierr, n, fid
 
     SKIP_ASYMMETRIC = .false.
+    SKIP_FILL_BND   = .false.
+    SAME_ORDER      = .false.
     rewind( IO_FID_CONF )
     read( IO_FID_CONF, nml=PARAM_TEST_COMM_ORDER, iostat=ierr )
     if ( ierr > 0 ) then
        call AssertEqual( "PARAM_TEST_COMM_ORDER read by the test", 0, ierr )
     end if
     skip_case4 = SKIP_ASYMMETRIC
+    only_no_fill_bnd = SKIP_FILL_BND
+    same_order_job = SAME_ORDER
+
+    ! the communication files (the first file if none is given): only SAME_ORDER of their
+    ! PARAM_TEST_COMM_ORDER is used
+    nsend_max_any = -1
+    if ( command_argument_count() > 1 ) then
+       do n = 2, command_argument_count()
+          call get_command_argument( n, fname )
+          comm_conf = fname
+          open( newunit=fid, file=trim(fname), status="old", form="formatted", action="read" )
+          SAME_ORDER = .false.
+          rewind( fid )
+          read( fid, nml=PARAM_TEST_COMM_ORDER, iostat=ierr )
+          if ( ierr > 0 ) then
+             call AssertEqual( "PARAM_TEST_COMM_ORDER read by the test ("//trim(fname)//")", 0, ierr )
+          end if
+          same_order_job = same_order_job .or. SAME_ORDER
+          call read_layout2( layout2, fid=fid, nsend_max=nsend_max )
+          nsend_max_any = max( nsend_max_any, nsend_max )
+          close( fid )
+       end do
+    else
+       comm_conf = "(the first configuration file)"
+       call read_layout2( layout2, nsend_max=nsend_max_any )
+    end if
+    if ( nsend_max_any > 0 .and. .not. same_order_job ) then
+       LOG_INFO("test_comm_order",*) 'COMM_NSEND_POSTED_MAX > 0 requires SAME_ORDER (the posts would differ among the processes)'
+       call AssertEqual( "COMM_NSEND_POSTED_MAX > 0 requires SAME_ORDER", 0, nsend_max_any )
+    end if
+
+    if ( same_order_job ) then
+       skip_case4 = .true.
+       if ( PRC_myrank == 0 ) write(*,*) 'test_comm_order: same order in all the processes (SAME_ORDER)'
+    end if
+    LOG_INFO("test_comm_order",*) 'post and wait in the same order in all the processes: ', same_order_job
     LOG_INFO("test_comm_order",*) 'skip the cases with posts and waits that differ among the processes: ', skip_case4
+    LOG_INFO("test_comm_order",*) 'skip the cases with FILL_BND = .true.: ', only_no_fill_bnd
   end subroutine read_test_conf
 
   !-----------------------------------------------------------------------------
@@ -544,16 +727,464 @@ contains
     call check_groups
   end subroutine setup_groups
 
+  !-----------------------------------------------------------------------------
+  !> phase C: groups of unbound IDs (COMM_vars8_unbound_init), without and with FILL_BND; the
+  !! groups are declared again for the second run (the same IDs)
+  subroutine run_phase_c
+    fill_bnd = .false.
+    call setup_ub_groups
+    call run_ub_cases
+    if ( .not. only_no_fill_bnd ) then
+       fill_bnd = .true.
+       call setup_ub_groups
+       call run_ub_cases
+    end if
+  end subroutine run_phase_c
+
+  !-----------------------------------------------------------------------------
+  !> phase D (issue #3625): 2-D exchanges of grid 1 (8-direction: never the layout 2 nor a batch,
+  !! so that each has the nominal sends of the current layout, nsend_exch_max) with the vids 1 to
+  !! NV_D: vid NV_D posted, 48 exchanges posted and waited one at a time (vids 1 to 3 in turn), the
+  !! vids 1 to NV_D - 1 posted and waited in the reverse order, and vid NV_D waited; checked with the
+  !! source cells. Then the counts of the limit of the sends in progress are checked (see the header)
+  subroutine run_phase_d
+    character(len=*), parameter :: cname = "phase D: queue of the exchanges in progress"
+    real(RP), allocatable :: s2(:,:,:)
+    integer :: nsend_max, nsend, nsend_peak, nsend_exch_max, exch_max2
+    integer(int64) :: ndrain
+    integer :: i, k, v
+
+    if ( COMM_get_vsize_max() < NV_D ) then
+       call AssertEqual( cname//": COMM_vsize_max is at least NV_D ("//trim(comm_conf)//")", NV_D, COMM_get_vsize_max() )
+    end if
+
+    fill_bnd = .false.
+    allocate( s2(grd(1)%IA,grd(1)%JA,NV_D) )
+    do k = 1, NV_D
+       call fill_2d( 1, s2(:,:,k) )
+    end do
+    !$acc enter data copyin(s2)
+
+    call COMM_vars8( s2(:,:,NV_D), NV_D, gid=grd(1)%gid )
+    do i = 1, 48
+       v = 1 + mod( i, 3 )
+       call COMM_vars8( s2(:,:,v), v, gid=grd(1)%gid )
+       call COMM_wait ( s2(:,:,v), v, fill_bnd, gid=grd(1)%gid )
+    end do
+    do v = 1, NV_D - 1
+       call COMM_vars8( s2(:,:,v), v, gid=grd(1)%gid )
+    end do
+    do v = NV_D - 1, 1, -1
+       call COMM_wait( s2(:,:,v), v, fill_bnd, gid=grd(1)%gid )
+    end do
+    call COMM_wait( s2(:,:,NV_D), NV_D, fill_bnd, gid=grd(1)%gid )
+    !$acc wait
+    !$acc update host(s2)
+    !$acc exit data delete(s2)
+
+    do k = 1, NV_D
+       call check_2d( 1, 8, s2(:,:,k), cname//" ("//trim(comm_conf)//")" )
+    end do
+
+    ! the counts since COMM_setup
+    call COMM_get_nsend_posted_info( nsend_max, nsend, nsend_peak, ndrain, exch_max2, gid=grd(2)%gid )
+    call COMM_get_nsend_posted_info( nsend_max, nsend, nsend_peak, ndrain, nsend_exch_max, gid=grd(1)%gid )
+    LOG_INFO("test_comm_order",*) cname, ': limit, peak, exchanges completed by the limit, largest exchange (grids 1, 2) = ', &
+                                  nsend_max, nsend_peak, ndrain, nsend_exch_max, exch_max2
+    if ( PRC_myrank == 0 ) write(*,*) 'test_comm_order: ', cname, ' OK: limit, peak, completed by the limit = ', &
+                                      nsend_max, nsend_peak, ndrain, ' (', trim(comm_conf), ')'
+    call AssertEqual( cname//": sends in progress after the waits ("//trim(comm_conf)//")", 0, nsend )
+    if ( nsend_max == 0 ) then
+       if ( ndrain /= 0_int64 ) then
+          call AssertEqual( cname//": no exchange completed without a limit ("//trim(comm_conf)//")", .true., .false. )
+       end if
+    else
+       if ( nsend_peak > max( nsend_max, nsend_exch_max, exch_max2 ) ) then
+          call AssertEqual( cname//": peak of the sends in progress at most the limit or the largest exchange ("// &
+                            trim(comm_conf)//")", max( nsend_max, nsend_exch_max, exch_max2 ), nsend_peak )
+       end if
+       if ( nsend_max >= NSEND_NEVER ) then
+          if ( ndrain /= 0_int64 ) then
+             call AssertEqual( cname//": no exchange completed with a limit never reached ("//trim(comm_conf)//")", &
+                               .true., .false. )
+          end if
+          if ( nsend_peak < NV_D * nsend_exch_max ) then
+             call AssertEqual( cname//": peak of the sends in progress at least that of phase D ("//trim(comm_conf)//")", &
+                               NV_D * nsend_exch_max, nsend_peak )
+          end if
+       else if ( NV_D * nsend_exch_max > nsend_max ) then
+          if ( ndrain == 0_int64 ) then
+             call AssertEqual( cname//": exchanges completed by the limit ("//trim(comm_conf)//")", .true., .false. )
+          end if
+       end if
+    end if
+  end subroutine run_phase_d
+
+  !> phase C: the groups of phase B are declared as groups of unbound IDs (each one twice), with a
+  !! persistent variable registered before them (lone, in 2-D) and one after them (d1): their IDs
+  !! follow the registrations only. m1, e1 and f1 are exchanged with the vids 1, 2 and 3
+  subroutine setup_ub_groups
+    integer :: n, f
+
+    call COMM_vars_finalize
+    nreg_ub(:) = 0
+    do n = 1, size(lone)
+       call regist_ub_field( lone(n) )
+    end do
+    call declare_ub( "test-ub-ga", ga )
+    call declare_ub( "test-ub-gp", gp )
+    call declare_ub( "test-ub-g1", g1 )
+    call declare_ub( "test-ub-gb", gb )
+    call regist_ub_field( V_D1 )
+
+    fld(V_M1)%vid = 1
+    fld(V_E1)%vid = 2
+    fld(V_F1)%vid = 3
+    fld(V_N1)%vid = fld(V_N1)%pid
+
+    ! an ID is given with an array other than that of the declaration (any array may be)
+    f = fld(ga(1))%vid
+    fld(ga(1))%vid = fld(ga(2))%vid
+    fld(ga(2))%vid = f
+
+    call check_ub_groups
+  end subroutine setup_ub_groups
+
+  !> declare a group of unbound IDs for the fields mem, twice: the IDs must be the same, and the
+  !! same as at the first declaration in the setup
+  subroutine declare_ub( name, mem )
+    character(len=*), intent(in) :: name
+    integer,          intent(in) :: mem(:)
+    integer :: ids(size(mem)), ids2(size(mem))
+    integer :: n, f, ig
+
+    ig = fld(mem(1))%grid
+    call COMM_vars8_unbound_init( name, size(mem), ids, gid=grd(ig)%gid )
+    call COMM_vars8_unbound_init( name, size(mem), ids2, gid=grd(ig)%gid )
+    do n = 1, size(mem)
+       f = mem(n)
+       call AssertEqual( "ID of "//fld(f)%name//" in "//name//", declared again ("//trim(comm_conf)//")", ids(n), ids2(n) )
+       if ( ub_first(f) /= 0 ) then
+          call AssertEqual( "ID of "//fld(f)%name//" in "//name//", after COMM_vars_finalize ("//trim(comm_conf)//")", &
+                            ub_first(f), ids(n) )
+       end if
+       ub_first(f) = ids(n)
+       if ( ids(n) <= COMM_get_vsize_max() ) then
+          call AssertEqual( "ID of "//fld(f)%name//" in "//name//" is not a vid ("//trim(comm_conf)//")", .true., .false. )
+       end if
+       fld(f)%vid = ids(n)
+    end do
+  end subroutine declare_ub
+
+  !> register a persistent field in phase C: the ID must follow the registrations of persistent
+  !! variables on its grid only (the vid unchanged without persistent communication)
+  subroutine regist_ub_field( f )
+    integer, intent(in) :: f
+
+    fld(f)%vid = fld(f)%pid
+    if ( fld(f)%ndir == 8 ) then
+       call COMM_vars8_init( fld(f)%name, fld(f)%v, fld(f)%vid, gid=grd(fld(f)%grid)%gid )
+    else
+       call COMM_vars_init ( fld(f)%name, fld(f)%v, fld(f)%vid, gid=grd(fld(f)%grid)%gid )
+    end if
+    if ( pc_on ) then
+       nreg_ub(fld(f)%grid) = nreg_ub(fld(f)%grid) + 1
+       call AssertEqual( "ID of "//fld(f)%name//" registered with the groups of unbound IDs ("//trim(comm_conf)//")", &
+                         COMM_get_vsize_max() + nreg_ub(fld(f)%grid), fld(f)%vid )
+    else
+       call AssertEqual( "vid of "//fld(f)%name//" with the groups of unbound IDs ("//trim(comm_conf)//")", &
+                         fld(f)%pid, fld(f)%vid )
+    end if
+  end subroutine regist_ub_field
+
+  !> OP_VFIN in phase C: the persistent variables are released, and registered again
+  subroutine release_ub_others
+    integer :: n
+
+    call COMM_vars_finalize
+    nreg_ub(:) = 0
+    do n = 1, size(lone)
+       call regist_ub_field( lone(n) )
+    end do
+    call regist_ub_field( V_D1 )
+  end subroutine release_ub_others
+
+  !> state of a group of n unbound IDs: in batch with COMM_USE_BATCH and COMM_USE_NONPC_BATCH (and
+  !! persistent communication, not in 2-D) if it has two or more members, checked otherwise
+  integer function ub_state( n )
+    integer, intent(in) :: n
+
+    if ( pc_on .and. batch .and. batch_nonpc .and. n >= 2 ) then
+       ub_state = COMM_PC_GROUP_BATCH
+    else
+       ub_state = COMM_PC_GROUP_CHECK
+    end if
+  end function ub_state
+
+  !> phase C: the state of the group of each field (COMM_get_pc_info), with the number of the
+  !! requests of the group in batch, and no persistent request of the IDs; the persistent variables
+  !! registered with the groups are not in a group
+  subroutine check_ub_groups
+    integer :: f, n, nreq, state, nreq_group, nmem_group, state_ex, nreq_ex, nbatch
+    character(len=H_LONG) :: label
+
+    nbatch = 0
+    do f = 1, NF
+       n = group_size( f )
+       if ( n == 0 ) cycle
+       label = trim(fld(f)%name)//", unbound ("//trim(comm_conf)//")"
+       call COMM_get_pc_info( fld(f)%vid, nreq=nreq, state=state, nreq_group=nreq_group, nmem_group=nmem_group, &
+                              gid=grd(fld(f)%grid)%gid )
+       state_ex = ub_state( n )
+       nreq_ex = 0
+       if ( state_ex == COMM_PC_GROUP_BATCH ) then
+          nreq_ex = expected_group_nreq( fld(f)%grid )
+          nbatch = nbatch + 1
+       end if
+       LOG_INFO("test_comm_order",*) 'group of ', trim(label), ': state, members, requests of the group = ', &
+                                     state, nmem_group, nreq_group
+       call AssertEqual( "group of "//trim(label), state_ex, state )
+       call AssertEqual( "members of the group of "//trim(label), n, nmem_group )
+       call AssertEqual( "requests of the group of "//trim(label), nreq_ex, nreq_group )
+       call AssertEqual( "number of the persistent requests of "//trim(label), 0, nreq )
+    end do
+    if ( ub_state( 2 ) == COMM_PC_GROUP_BATCH .and. nbatch == 0 ) then
+       call AssertEqual( "unbound IDs in a group in batch ("//trim(comm_conf)//")", 1, 0 )
+    end if
+    if ( pc_on ) then
+       do n = 1, size(lone) + 1
+          if ( n <= size(lone) ) then
+             f = lone(n)
+          else
+             f = V_D1
+          end if
+          call COMM_get_pc_info( fld(f)%vid, nreq=nreq, state=state, gid=grd(fld(f)%grid)%gid )
+          call AssertEqual( "group of "//trim(fld(f)%name)//" with the groups of unbound IDs ("//trim(comm_conf)//")", &
+                            COMM_PC_GROUP_NONE, state )
+          call AssertEqual( "number of the persistent requests of "//trim(fld(f)%name)//" with the groups of unbound IDs", &
+                            expected_nreq( f, read_layout2_value() ), nreq )
+       end do
+    end if
+  end subroutine check_ub_groups
+
+  !-----------------------------------------------------------------------------
+  !> the cases of phase C: those of phase B, and three more
+  subroutine run_ub_cases
+    integer, allocatable :: pa(:), wa(:)
+
+    call run_group_cases
+
+    ! two groups and the vids 1 to 3 in progress at the same time (the packing buffers of the
+    ! members exchanged alone are not those of the vids)
+    call run_gcase( "unbound groups with the vids 1 to 3", &
+                    (/ perm(ga), V_M1, perm(gp), V_E1, V_F1, -V_M1, -perm(gp), -V_F1, -perm(ga), -V_E1 /) )
+
+    ! a group in batch takes no packing buffer
+    if ( ub_state( size(ga) ) == COMM_PC_GROUP_BATCH ) then
+       call run_ub_all_vids
+    else if ( PRC_myrank == 0 ) then
+       write(*,*) 'test_comm_order: unbound group with all the vids in use skipped (not in batch)'
+    end if
+
+    ! a group of arrays that are not on the device
+    call run_ub_host
+
+    ! COMM_vars_finalize between the posts of a group, after the posts of two groups, and between
+    ! the waits of a group (a member of each group not waited): the IDs stay valid, and d1, registered
+    ! again each time, is exchanged at the end
+    pa = perm(ga)
+    wa = perm(ga(size(ga):1:-1))
+    call run_gcase( "COMM_vars_finalize in rounds of unbound groups", &
+                    (/ pa(1), OP_VFIN, pa(2:), perm(gp), OP_VFIN, -wa(1), OP_VFIN, -wa(2:), -perm(gp), V_D1, -V_D1 /) )
+  end subroutine run_ub_cases
+
+  !> a group in batch exchanged while the 2-D exchanges of all the vids of grid 1 (1 to
+  !! COMM_vsize_max) are in progress; compared as in run_gcase, and the 2-D exchanges with the
+  !! source cells
+  subroutine run_ub_all_vids
+    character(len=*), parameter :: cname = "unbound group in batch with all the vids in use"
+    real(RP), allocatable :: s2(:,:,:)
+    logical :: used(NF)
+    integer, allocatable :: pa(:), wa(:)
+    integer :: vmax, k, n, r, f, ncheck, ib
+
+    vmax = COMM_get_vsize_max()
+    allocate( s2(grd(1)%IA,grd(1)%JA,vmax) )
+    s2(:,:,:) = 0.0_RP
+    !$acc enter data copyin(s2)
+    used(:) = .false.
+    used(ga) = .true.
+    ib = merge( 1, 0, fill_bnd )
+
+    do r = 1, NROUND
+       do n = 1, size(ga)
+          f = ga(n)
+          if ( .not. allocated( saved(f,r,ib)%v ) ) then
+             call AssertEqual( cname//": "//fld(f)%name//" (result of phase A kept)", .true., .false. )
+          end if
+          fld(f)%ref(:,:,:) = saved(f,r,ib)%v(:,:,:)
+          call make_expect( f, r, ncheck )
+       end do
+
+       ! other values in the buffer of the group
+       call fill_all( r + NROUND, used )
+       do n = 1, size(ga)
+          call post( ga(n) )
+       end do
+       do n = 1, size(ga)
+          call wait( ga(n) )
+       end do
+       call to_host
+
+       call fill_all( r, used )
+       do k = 1, vmax
+          call fill_2d( r, s2(:,:,k) )
+       end do
+       !$acc update device(s2)
+       do k = 1, vmax
+          call COMM_vars8( s2(:,:,k), k, gid=grd(1)%gid )
+       end do
+       pa = perm(ga)
+       wa = perm(ga(size(ga):1:-1))
+       do n = 1, size(ga)
+          call post( pa(n) )
+       end do
+       do n = 1, size(ga)
+          call wait( wa(n) )
+       end do
+       do k = vmax, 1, -1
+          call COMM_wait( s2(:,:,k), k, fill_bnd, gid=grd(1)%gid )
+       end do
+       call to_host
+       !$acc update host(s2)
+
+       do n = 1, size(ga)
+          f = ga(n)
+          call check( cname//": "//fld(f)%name//" (source cells)", fld(f)%expect, fld(f)%v )
+          call compare_saved( cname, f, r )
+       end do
+       do k = 1, vmax
+          call check_2d( r, 8, s2(:,:,k), cname//": 2-D exchanges" )
+       end do
+    end do
+
+    !$acc exit data delete(s2)
+    LOG_INFO("test_comm_order",*) cname, ': OK (FILL_BND = ', fill_bnd, ', vids: ', vmax, ')'
+    if ( PRC_myrank == 0 ) write(*,*) 'test_comm_order: ', cname, ' OK (FILL_BND = ', fill_bnd, ')'
+  end subroutine run_ub_all_vids
+
+  !-----------------------------------------------------------------------------
+  !> a group of two unbound IDs for h1 and h2, which are never on the device (in the place of a1
+  !! and b1, with their values), in two rounds checked with the source cells. In the OpenACC build,
+  !! a member of a group in batch that is not on the device is copied whole for its packing and
+  !! unpacking, and COMM writes a warning once for the group (in each process): HOST_MARK is written
+  !! once in the setup (in each process) where the group is in batch, and make run-comm-order
+  !! checks that the warnings are as many. Without OpenACC it is a usual group
+  subroutine run_ub_host
+    character(len=*), parameter :: cname = "unbound group of arrays not on the device"
+    integer :: ids(2), mem(2), ord(2), keep(2)
+    logical :: used(NF)
+    integer :: n, r, f, ncheck, nreq, state
+
+    mem(:) = (/ V_A1, V_B1 /)
+    call COMM_vars8_unbound_init( "test-ub-host", 2, ids, gid=grd(1)%gid )
+    do n = 1, 2
+       call COMM_get_pc_info( ids(n), nreq=nreq, state=state, gid=grd(1)%gid )
+       call AssertEqual( cname//" ("//trim(comm_conf)//")", ub_state( 2 ), state )
+    end do
+
+    keep(:) = fld(mem)%vid
+    fld(mem)%vid = ids(:)
+    fld(V_A1)%v => h1
+    fld(V_B1)%v => h2
+    used(:) = .false.
+    used(mem) = .true.
+    do r = 1, NROUND
+       call fill_all( r, used )
+       ord = perm( mem )
+       do n = 1, 2
+          call post( ord(n) )
+       end do
+       do n = 2, 1, -1
+          call wait( ord(n) )
+       end do
+       call to_host
+       do n = 1, 2
+          f = mem(n)
+          fld(f)%ref(:,:,:) = fld(f)%v(:,:,:)
+          call make_expect( f, r, ncheck )
+          call check( cname//" ("//trim(comm_conf)//"): "//fld(f)%name//" (source cells)", fld(f)%expect, fld(f)%v )
+       end do
+    end do
+    fld(V_A1)%v => a1
+    fld(V_B1)%v => b1
+    fld(mem)%vid = keep(:)
+
+#ifdef _OPENACC
+    if ( state == COMM_PC_GROUP_BATCH .and. .not. host_marked ) then
+       write(*,*) HOST_MARK
+       host_marked = .true.
+    end if
+#endif
+
+    LOG_INFO("test_comm_order",*) cname, ': OK (FILL_BND = ', fill_bnd, ', state = ', state, ')'
+    if ( PRC_myrank == 0 ) write(*,*) 'test_comm_order: ', cname, ' OK (FILL_BND = ', fill_bnd, ')'
+  end subroutine run_ub_host
+
+  !-----------------------------------------------------------------------------
+  !> in the setups again: a group of two unbound IDs for a1 and b1 (in the order of irep), a round
+  !! checked with the source cells. The IDs must differ from those of the last setup (they are
+  !! stale after COMM_finalize)
+  subroutine run_ub_single
+    integer :: ids(2), mem(2), ord(2), keep(2)
+    integer :: n, f, ncheck, nreq, state
+
+    if ( mod( irep, 2 ) == 1 ) then
+       mem(:) = (/ V_A1, V_B1 /)
+    else
+       mem(:) = (/ V_B1, V_A1 /)
+    end if
+    call COMM_vars8_unbound_init( "test-ub-again", 2, ids, gid=grd(1)%gid )
+    if ( ub_again(1) /= 0 ) then
+       if ( any( ids(:) == ub_again(:) ) ) then
+          call AssertEqual( "IDs of the group of unbound IDs differ from the last setup ("//trim(comm_conf)//")", &
+                            .true., .false. )
+       end if
+    end if
+    ub_again(:) = ids(:)
+    do n = 1, 2
+       call COMM_get_pc_info( ids(n), nreq=nreq, state=state, gid=grd(1)%gid )
+       call AssertEqual( "group of unbound IDs, setup again ("//trim(comm_conf)//")", ub_state( 2 ), state )
+    end do
+
+    keep(:) = fld(mem)%vid
+    fld(mem)%vid = ids(:)
+    call fill_all( 1 )
+    ord = perm( mem )
+    do n = 1, 2
+       call post( ord(n) )
+    end do
+    do n = 2, 1, -1
+       call wait( ord(n) )
+    end do
+    call to_host
+    do n = 1, 2
+       f = mem(n)
+       fld(f)%ref(:,:,:) = fld(f)%v(:,:,:)
+       call make_expect( f, 1, ncheck )
+       call check( "group of unbound IDs, setup again ("//trim(comm_conf)//"): "//fld(f)%name//" (source cells)", &
+                   fld(f)%expect, fld(f)%v )
+    end do
+    fld(mem)%vid = keep(:)
+  end subroutine run_ub_single
+
   !> register a persistent field again: the ID must follow the registrations on its grid
   subroutine regist_field( f, nreg )
     integer, intent(in)    :: f
     integer, intent(inout) :: nreg(2)
 
     fld(f)%vid = fld(f)%pid
-    if ( is_unbound( f ) ) then
-       ! an ID that is not bound to the array (issue #3624)
-       call COMM_vars8_init( fld(f)%name, fld(f)%vid, gid=grd(fld(f)%grid)%gid )
-    else if ( fld(f)%ndir == 8 ) then
+    if ( fld(f)%ndir == 8 ) then
        call COMM_vars8_init( fld(f)%name, fld(f)%v, fld(f)%vid, gid=grd(fld(f)%grid)%gid )
     else
        call COMM_vars_init ( fld(f)%name, fld(f)%v, fld(f)%vid, gid=grd(fld(f)%grid)%gid )
@@ -562,14 +1193,6 @@ contains
     call AssertEqual( "ID of "//fld(f)%name//" registered with the groups ("//trim(comm_conf)//")", &
                       COMM_get_vsize_max() + nreg(fld(f)%grid), fld(f)%vid )
   end subroutine regist_field
-
-  !> the field is registered with an ID not bound to its array: the members of the groups of two
-  !! or more in phase C
-  logical function is_unbound( f )
-    integer, intent(in) :: f
-
-    is_unbound = unbound .and. group_size( f ) >= 2
-  end function is_unbound
 
   !> number of the members of the group of a field in phase B (0 if not in a group)
   function group_size( f ) result(n)
@@ -600,7 +1223,7 @@ contains
        n = group_size( f )
        if ( n == 0 ) then
           state_ex = COMM_PC_GROUP_NONE
-       else if ( batch .and. n >= 2 .and. ( batch_nonpc .or. .not. is_unbound( f ) ) ) then
+       else if ( batch .and. n >= 2 ) then
           state_ex = COMM_PC_GROUP_BATCH
        else
           state_ex = COMM_PC_GROUP_CHECK
@@ -616,14 +1239,10 @@ contains
        call AssertEqual( "members of the group of "//trim(label), n, nmem_group )
        call AssertEqual( "requests of the group of "//trim(label), nreq_ex, nreq_group )
        call AssertEqual( "requests of the group of "//trim(label)//" at most", .true., nreq_group <= NREQ_GROUP_MAX )
-       if ( is_unbound( f ) ) then
-          call AssertEqual( "number of the persistent requests of "//trim(label)//" (not bound to the array)", 0, nreq )
-       else
-          call AssertEqual( "number of the persistent requests of "//trim(label)//" with the groups", &
-                            expected_nreq( f, read_layout2_value() ), nreq )
-       end if
+       call AssertEqual( "number of the persistent requests of "//trim(label)//" with the groups", &
+                         expected_nreq( f, read_layout2_value() ), nreq )
     end do
-    if ( batch .and. ( batch_nonpc .or. .not. unbound ) .and. nbatch == 0 ) then
+    if ( batch .and. nbatch == 0 ) then
        call AssertEqual( "variables in a group in batch ("//trim(comm_conf)//")", 1, 0 )
     end if
   end subroutine check_groups
@@ -689,7 +1308,40 @@ contains
     ! two rounds of a group in a case
     call run_gcase( "two rounds of a group", &
                     (/ perm(ga), lone, -perm(ga), -lone, perm(ga(size(ga):1:-1)), lone, -perm(ga(size(ga):1:-1)), -lone /) )
+
+    ! the limit of the sends in progress (issue #3625): with the limit 1, the post of d1 completes the
+    ! round of the group in progress (in batch: COMM_drain of a group of persistent variables in
+    ! phase B, of unbound IDs in phase C), which is checked by the count (see check_drained)
+    call run_gcase( "exchange posted after a group", &
+                    (/ perm(ga), lone, OP_MARK, V_D1, OP_DRAINED, -V_D1, -perm(ga(size(ga):1:-1)), -lone /) )
   end subroutine run_group_cases
+
+  !-----------------------------------------------------------------------------
+  !> OP_DRAINED of a case: with the limit 1 and the group of ga in batch, the post since OP_MARK
+  !! (ndrain_mark) has completed the round of the group by the limit, and only it (the exchange just
+  !! posted is not completed); not checked otherwise
+  subroutine check_drained( cname, ndrain_mark )
+    character(len=*), intent(in) :: cname
+    integer(int64),   intent(in) :: ndrain_mark
+
+    integer :: nsend_max, nsend, nsend_peak, nsend_exch_max, nreq, state
+    integer(int64) :: ndrain
+    logical :: unbound
+
+    call COMM_get_nsend_posted_info( nsend_max, nsend, nsend_peak, ndrain, nsend_exch_max, gid=grd(1)%gid )
+    call COMM_get_pc_info( fld(ga(1))%vid, nreq=nreq, state=state, gid=grd(1)%gid )
+    if ( nsend_max /= 1 .or. state /= COMM_PC_GROUP_BATCH ) return
+
+    unbound = ub_first(ga(1)) /= 0 ! phase C
+    LOG_INFO("test_comm_order",*) trim(cname), ': exchanges completed by the limit (unbound IDs: ', unbound, ') = ', &
+                                  ndrain - ndrain_mark
+    if ( ndrain /= ndrain_mark + 1_int64 ) then
+       call AssertEqual( cname//": the group in batch completed by the limit 1 ("//trim(comm_conf)//")", .true., .false. )
+    end if
+    if ( PRC_myrank == 0 .and. .not. fill_bnd ) then
+       write(*,*) 'test_comm_order: group in batch completed by the limit (unbound IDs: ', unbound, ')'
+    end if
+  end subroutine check_drained
 
   !-----------------------------------------------------------------------------
   !> run a sequence of posts and waits of phase B (see run_case). The result is compared with the
@@ -702,12 +1354,15 @@ contains
 
     logical :: used(NF)
     integer :: n, r, f, ncheck, nhalo, ib
+    integer :: nsend_max, nsend, nsend_peak, nsend_exch_max
+    integer(int64) :: ndrain_mark
 
     used(:) = .false.
     do n = 1, size(ops)
        if ( abs(ops(n)) <= NF ) used(abs(ops(n))) = .true.
     end do
     ib = merge( 1, 0, fill_bnd )
+    ndrain_mark = 0_int64
 
     nhalo = 0
     do r = 1, NROUND
@@ -738,6 +1393,13 @@ contains
           if ( ops(n) == OP_2D ) then
              ! with the packing buffer of n1 (that of a1 may be in use: a1 is a member of ga)
              call exchange_2d( r, fld(V_N1)%pid )
+          else if ( ops(n) == OP_VFIN ) then
+             ! the persistent variables are released and registered again (phase C)
+             call release_ub_others
+          else if ( ops(n) == OP_MARK ) then
+             call COMM_get_nsend_posted_info( nsend_max, nsend, nsend_peak, ndrain_mark, nsend_exch_max, gid=grd(1)%gid )
+          else if ( ops(n) == OP_DRAINED ) then
+             call check_drained( cname, ndrain_mark )
           else if ( ops(n) > 0 ) then
              call post( ops(n) )
           else
@@ -825,7 +1487,7 @@ contains
     ndiffer = 0
     do f = 1, NF
        label = trim(fld(f)%name)//" ("//trim(comm_conf)//")"
-       if ( fld(f)%persistent .and. sel(f) ) then
+       if ( fld(f)%persistent .and. sel(f) .and. pc_on ) then
           call COMM_get_pc_info( fld(f)%vid, nreq=nreq, state=state, gid=grd(fld(f)%grid)%gid )
           LOG_INFO("test_comm_order",*) 'number of the persistent requests of ', trim(label), ': ', nreq
           call AssertEqual( "number of the persistent requests of "//trim(label), expected_nreq( f, layout2 ), nreq )
@@ -910,7 +1572,7 @@ contains
     if ( present(pid) ) pid_ = pid
 
     do ndir = 8, 4, -4
-       call fill_2d( r )
+       call fill_2d( r, s1 )
        !$acc update device(s1)
        if ( ndir == 8 ) then
           call COMM_vars8( s1, pid_, gid=grd(1)%gid )
@@ -920,12 +1582,13 @@ contains
        call COMM_wait( s1, pid_, fill_bnd, gid=grd(1)%gid )
        !$acc wait
        !$acc update host(s1)
-       call check_2d( r, ndir )
+       call check_2d( r, ndir, s1, "persistent and non-persistent, same buffer: s1" )
     end do
   end subroutine exchange_2d
 
-  subroutine fill_2d( r )
-    integer, intent(in) :: r
+  subroutine fill_2d( r, s )
+    integer,  intent(in)  :: r
+    real(RP), intent(out) :: s(:,:)
     integer  :: i, j
     real(RP) :: sgn
 
@@ -934,9 +1597,9 @@ contains
     do j = 1, g%JA
     do i = 1, g%IA
        if ( i >= g%IS .and. i <= g%IE .and. j >= g%JS .and. j <= g%JE ) then
-          s1(i,j) = sgn * inner_value( OP_2D, gi(g,i), gj(g,j), 1 )
+          s(i,j) = sgn * inner_value( OP_2D, gi(g,i), gj(g,j), 1 )
        else
-          s1(i,j) = sgn * ( 2.0E7_RP + real(OP_2D,RP) * 1.0E5_RP + real(PRC_myrank,RP) * 1.0E4_RP &
+          s(i,j) = sgn * ( 2.0E7_RP + real(OP_2D,RP) * 1.0E5_RP + real(PRC_myrank,RP) * 1.0E4_RP &
                           + real(i,RP) * 100.0_RP + real(j,RP) )
        end if
     end do
@@ -945,8 +1608,10 @@ contains
   end subroutine fill_2d
 
   !> the halos whose source cell is in the domain (as in make_expect)
-  subroutine check_2d( r, ndir )
-    integer, intent(in) :: r, ndir
+  subroutine check_2d( r, ndir, s, cname )
+    integer,          intent(in) :: r, ndir
+    real(RP),         intent(in) :: s(:,:)
+    character(len=*), intent(in) :: cname
     integer  :: i, j, ig, jg, nxg, nyg
     logical  :: inner_i, inner_j, defined
     real(RP) :: sgn, val
@@ -981,9 +1646,8 @@ contains
        if ( ndir == 4 .and. .not. inner_i .and. .not. inner_j ) defined = .false.
        if ( .not. defined ) cycle
        val = sgn * inner_value( OP_2D, ig, jg, 1 )
-       if ( s1(i,j) /= val ) then
-          call AssertEqual( "persistent and non-persistent, same buffer: s1 ("//trim(label)//", source cells)", &
-                            val, s1(i,j) )
+       if ( s(i,j) /= val ) then
+          call AssertEqual( cname//" ("//trim(label)//", source cells)", val, s(i,j) )
        end if
     end do
     end do
@@ -1280,13 +1944,16 @@ contains
   !> order of the fields in this process. More than two fields: rotated by y and reversed where x is
   !! odd, so that all the neighbors have different orders (a reversed order is not a rotation).
   !! Two fields: reversed where x + y is odd (the diagonal neighbors have the same order).
+  !! With SAME_ORDER: the order given, in all the processes.
   function perm( a ) result(b)
     integer, intent(in) :: a(:)
     integer :: b(size(a))
     integer :: n, m
 
     n = size(a)
-    if ( n > 2 ) then
+    if ( same_order_job ) then
+       b(:) = a(:)
+    else if ( n > 2 ) then
        do m = 1, n
           b(m) = a( mod( m - 1 + iy, n ) + 1 )
        end do

@@ -166,7 +166,7 @@ contains
 
     endif
 
-    !$acc enter data create(PROG)
+    !$acc enter data copyin(PROG)
 
     return
   end subroutine ATMOS_DYN_vars_setup
@@ -196,18 +196,25 @@ contains
        COMM_wait
     implicit none
 
-    integer :: i, j, iv
+    integer :: k, i, j, iv
     !---------------------------------------------------------------------------
 
     do iv = 1, VA
-       !acc kernels
+       !$acc kernels
+       !$acc loop independent collapse(2)
        do j  = JS, JE
        do i  = IS, IE
-          PROG(   1:KS-1,i,j,iv) = PROG(KS,i,j,iv)
-          PROG(KE+1:KA,  i,j,iv) = PROG(KE,i,j,iv)
+          !$acc loop seq
+          do k = 1, KS-1
+             PROG(k,i,j,iv) = PROG(KS,i,j,iv)
+          end do
+          !$acc loop seq
+          do k = KE+1, KA
+             PROG(k,i,j,iv) = PROG(KE,i,j,iv)
+          end do
        enddo
        enddo
-       !acc end kernels
+       !$acc end kernels
 
        call COMM_vars8( PROG(:,:,:,iv), iv )
     enddo
@@ -268,7 +275,7 @@ contains
        FILE_CARTESC_flush
     implicit none
 
-    integer  :: i, j, iv
+    integer  :: k, i, j, iv
     !---------------------------------------------------------------------------
 
     if ( restart_fid /= -1 ) then
@@ -286,16 +293,23 @@ contains
           ! X/Y halos have been read from file
 
           ! fill K halos
-          !acc kernels copy(PROG)
+          !$acc kernels
+          !$acc loop independent collapse(3)
           do iv = 1, VA
              do j  = 1, JA
              do i  = 1, IA
-                PROG(   1:KS-1,i,j,iv) = PROG(KS,i,j,iv)
-                PROG(KE+1:KA,  i,j,iv) = PROG(KE,i,j,iv)
+                !$acc loop seq
+                do k = 1, KS-1
+                   PROG(k,i,j,iv) = PROG(KS,i,j,iv)
+                end do
+                !$acc loop seq
+                do k = KE+1, KA
+                   PROG(k,i,j,iv) = PROG(KE,i,j,iv)
+                end do
              enddo
              enddo
           enddo
-          !acc end kernels
+          !$acc end kernels
        else
           call ATMOS_DYN_vars_fillhalo
        end if

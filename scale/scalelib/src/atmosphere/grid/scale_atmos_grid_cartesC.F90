@@ -95,6 +95,8 @@ module scale_atmos_grid_cartesC
   !
   !++ Private procedure
   !
+  private :: ATMOS_GRID_CARTESC_spacing_periodic
+
   !-----------------------------------------------------------------------------
   !
   !++ Private parameters & variables
@@ -410,10 +412,90 @@ contains
     ATMOS_GRID_CARTESC_DOMAIN_CENTER_X = 0.5_RP * ( ATMOS_GRID_CARTESC_FXG(IHALO) + ATMOS_GRID_CARTESC_FXG(IAG-IHALO) )
     ATMOS_GRID_CARTESC_DOMAIN_CENTER_Y = 0.5_RP * ( ATMOS_GRID_CARTESC_FYG(JHALO) + ATMOS_GRID_CARTESC_FYG(JAG-JHALO) )
 
+    ! a file written by an older version has the halo of the spacings that is not wrapped
+    call ATMOS_GRID_CARTESC_spacing_periodic
+
     !$acc wait
 
     return
   end subroutine ATMOS_GRID_CARTESC_read
+
+  !-----------------------------------------------------------------------------
+  !> Replace the halo of the horizontal grid spacings in the periodic directions with the values of the other side
+  !! The face and center coordinates of the halo are extended from the domain, and their differences
+  !! (the spacings) differ from those of the other side by rounding, or by the stretching of the buffer.
+  !! Replace the halo of the global spacings (CDXG, FDXG, ...) and that of the local ones derived from them
+  !! (CDX, FDX, RCDX, RFDX, ...), so that the processes sharing a face at the periodic boundary use the same metrics.
+  !! The coordinates are kept. The halo in the non-periodic directions keeps the calculated values.
+  subroutine ATMOS_GRID_CARTESC_spacing_periodic
+    use scale_prc_cartesC, only: &
+       PRC_PERIODIC_X, &
+       PRC_PERIODIC_Y
+    implicit none
+
+    integer :: i, j
+    !---------------------------------------------------------------------------
+
+    if ( PRC_PERIODIC_X .and. IMAXG > 0 ) then
+       ! global: cell i and face i (east of cell i) are the same as those of cell IHALO+1+modulo(i-IHALO-1,IMAXG)
+       do i = 1, IAG
+          if ( i <= IHALO .or. i > IHALO+IMAXG ) then
+             ATMOS_GRID_CARTESC_CDXG(i) = ATMOS_GRID_CARTESC_CDXG( IHALO+1+modulo(i-IHALO-1,IMAXG) )
+          end if
+       end do
+       do i = 1, IAG-1
+          if ( i <= IHALO .or. i > IHALO+IMAXG ) then
+             ATMOS_GRID_CARTESC_FDXG(i) = ATMOS_GRID_CARTESC_FDXG( IHALO+1+modulo(i-IHALO-1,IMAXG) )
+          end if
+       end do
+
+       ! local
+       do i = 1, IA
+          if ( i < IS .or. i > IE ) then
+             ATMOS_GRID_CARTESC_CDX (i) = ATMOS_GRID_CARTESC_CDXG(i+IS_inG-IS)
+             ATMOS_GRID_CARTESC_RCDX(i) = 1.0_RP / ATMOS_GRID_CARTESC_CDX(i)
+          end if
+       end do
+       do i = 1, IA-1
+          if ( i < IS .or. i > IE ) then
+             ATMOS_GRID_CARTESC_FDX (i) = ATMOS_GRID_CARTESC_FDXG(i+IS_inG-IS)
+             ATMOS_GRID_CARTESC_RFDX(i) = 1.0_RP / ATMOS_GRID_CARTESC_FDX(i)
+          end if
+       end do
+       !$acc update device(ATMOS_GRID_CARTESC_CDXG, ATMOS_GRID_CARTESC_FDXG, ATMOS_GRID_CARTESC_CDX, ATMOS_GRID_CARTESC_FDX, ATMOS_GRID_CARTESC_RCDX, ATMOS_GRID_CARTESC_RFDX) async
+    end if
+
+    if ( PRC_PERIODIC_Y .and. JMAXG > 0 ) then
+       ! global: cell j and face j (north of cell j) are the same as those of cell JHALO+1+modulo(j-JHALO-1,JMAXG)
+       do j = 1, JAG
+          if ( j <= JHALO .or. j > JHALO+JMAXG ) then
+             ATMOS_GRID_CARTESC_CDYG(j) = ATMOS_GRID_CARTESC_CDYG( JHALO+1+modulo(j-JHALO-1,JMAXG) )
+          end if
+       end do
+       do j = 1, JAG-1
+          if ( j <= JHALO .or. j > JHALO+JMAXG ) then
+             ATMOS_GRID_CARTESC_FDYG(j) = ATMOS_GRID_CARTESC_FDYG( JHALO+1+modulo(j-JHALO-1,JMAXG) )
+          end if
+       end do
+
+       ! local
+       do j = 1, JA
+          if ( j < JS .or. j > JE ) then
+             ATMOS_GRID_CARTESC_CDY (j) = ATMOS_GRID_CARTESC_CDYG(j+JS_inG-JS)
+             ATMOS_GRID_CARTESC_RCDY(j) = 1.0_RP / ATMOS_GRID_CARTESC_CDY(j)
+          end if
+       end do
+       do j = 1, JA-1
+          if ( j < JS .or. j > JE ) then
+             ATMOS_GRID_CARTESC_FDY (j) = ATMOS_GRID_CARTESC_FDYG(j+JS_inG-JS)
+             ATMOS_GRID_CARTESC_RFDY(j) = 1.0_RP / ATMOS_GRID_CARTESC_FDY(j)
+          end if
+       end do
+       !$acc update device(ATMOS_GRID_CARTESC_CDYG, ATMOS_GRID_CARTESC_FDYG, ATMOS_GRID_CARTESC_CDY, ATMOS_GRID_CARTESC_FDY, ATMOS_GRID_CARTESC_RCDY, ATMOS_GRID_CARTESC_RFDY) async
+    end if
+
+    return
+  end subroutine ATMOS_GRID_CARTESC_spacing_periodic
 
   !-----------------------------------------------------------------------------
   !> Generate horizontal&vertical grid
@@ -956,6 +1038,8 @@ contains
 
     ATMOS_GRID_CARTESC_DOMAIN_CENTER_X = 0.5_RP * ( ATMOS_GRID_CARTESC_FXG(IHALO) + ATMOS_GRID_CARTESC_FXG(IAG-IHALO) )
     ATMOS_GRID_CARTESC_DOMAIN_CENTER_Y = 0.5_RP * ( ATMOS_GRID_CARTESC_FYG(JHALO) + ATMOS_GRID_CARTESC_FYG(JAG-JHALO) )
+
+    call ATMOS_GRID_CARTESC_spacing_periodic
 
     ! report
     LOG_NEWLINE

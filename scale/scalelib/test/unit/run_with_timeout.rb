@@ -9,11 +9,11 @@ def signal_group(signal, pid)
 rescue Errno::ESRCH
 end
 
-def terminate_group(pid)
+def terminate_group(pid, term_grace)
   begin
     signal_group('TERM', pid)
     # Signal handlers only record cancellation, so another signal cannot skip KILL.
-    sleep 0.5
+    sleep term_grace
   ensure
     signal_group('KILL', pid)
   end
@@ -32,10 +32,16 @@ def terminate_group(pid)
 end
 
 begin
+  term_grace = 0.5
+  if ARGV.first == '--term-grace'
+    ARGV.shift
+    term_grace = Float(ARGV.shift)
+    raise ArgumentError unless term_grace.finite? && term_grace.positive?
+  end
   seconds = Float(ARGV.shift)
   raise ArgumentError unless seconds.finite? && seconds.positive? && !ARGV.empty?
 rescue ArgumentError, TypeError
-  warn 'Usage: run_with_timeout.rb POSITIVE_SECONDS COMMAND [ARG ...]'
+  warn 'Usage: run_with_timeout.rb [--term-grace POSITIVE_SECONDS] POSITIVE_SECONDS COMMAND [ARG ...]'
   exit 2
 end
 
@@ -56,12 +62,12 @@ deadline = monotonic_time + seconds
 loop do
   status = Process.waitpid2(pid, Process::WNOHANG)&.last
   if cancellation
-    terminate_group(pid)
+    terminate_group(pid, term_grace)
     exit 128 + cancellation
   end
   exit(status.exitstatus || 128 + status.termsig) if status
   if monotonic_time >= deadline
-    terminate_group(pid)
+    terminate_group(pid, term_grace)
     warn "Command timed out after #{seconds} seconds"
     exit 124
   end
